@@ -30,7 +30,8 @@ def main():
             JOPLIN_OCR_LANG="",
             PYTHONUTF8="1",
         )
-        env.pop("PYTHONOPTIMIZE", None)
+        for key in ("PYTHONOPTIMIZE", "JOPLIN_ALLOW_NOTEBOOKS", "JOPLIN_DENY_NOTEBOOKS"):
+            env.pop(key, None)
         for args in commands:
             subprocess.run(
                 [sys.executable, *args],

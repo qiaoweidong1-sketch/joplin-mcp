@@ -1,12 +1,18 @@
 # Joplin MCP
 
+[English](README.en.md) · [下载 Windows 安装包](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) · [其他客户端](CLIENTS.md) · [更新记录](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md)
+
 在 Windows 上把 Joplin 桌面版接入 Codex，用自然语言搜索笔记、查看附件、整理目录。涉及正文的修改先生成差异预览，最终由你在电脑上确认。
 
-**v1.1.0** · Python 3.10+ · 本地 STDIO · 28 个基础工具 · 4 个可选写入工具
+**v1.2.0** · Python 3.10+ · 本地 STDIO · 28 个基础工具 · 4 个可选写入工具
 
 这是独立开发的 MCP 服务。Codex 通过标准输入输出启动 Python，Python 通过本机 Web Clipper 数据接口访问 Joplin。OneDrive 同步仍由 Joplin 负责。服务无需 OneDrive 密码，也不开放公网端口。
 
 ## Windows 快速开始
+
+已有 Python 和 Joplin 时，可以从 [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) 下载 `Joplin-MCP-1.2.0-Setup.exe`。请先完成下面第 1、2 步，运行安装器后按提示在本机输入令牌，再执行第 5 步。安装器未使用代码签名证书，建议先比对同一版本的 `SHA256SUMS.txt`。它将文件安装到 `%LOCALAPPDATA%\JoplinMCP\versions\1.2.0`，创建开始菜单入口，默认采用只读模式。首次安装需要联网下载 Python 依赖。
+
+也可解压源码包，按以下步骤手动安装。
 
 1. 安装带有 `pip` 和 `tkinter` 的 Python，推荐 Python 3.11 或 3.12。在 CMD 运行 `python --version` 确认能看到版本号。
 2. 打开 Joplin 桌面版，等笔记同步完成。在「工具 → 选项 → Web Clipper（网页剪藏器）」中启用服务，找到这台电脑的授权令牌。
@@ -60,6 +66,29 @@
 
 `export_resource` 将支持的附件原件导出到本机，最大 512 MiB。返回本地路径，客户端能否读取该文件或理解视频取决于客户端能力。外链工具只提取 HTTP(S) 链接，不自动访问网站。
 
+### 精准检索
+
+`semantic_search` 查询已索引的笔记。无需 Ollama 即可使用 `keyword`、`exact` 和 `regex`。后两者默认区分大小写，可设置 `case_sensitive=false`。结果中的 `source` 标明标题、正文或图片 ID，`match_offset` 是匹配在该来源中的字符偏移量。
+
+| 目标 | 模式 | 查询示例 |
+| --- | --- | --- |
+| 只找完整标识符 | `exact` | `rvalid`，排除 `arvalid` 和 `rvalid_q` |
+| 匹配赋值语句 | `regex` | `\brvalid\s*<=\s*1` |
+| 结合关键词和向量 | `auto` | `缓冲区满时如何处理背压` |
+
+首次扫描时，每个笔记本的清单在同一进程中供各批次复用，空闲 10 分钟后过期。单篇异常会记入 `failed`，后续笔记继续处理。等 `remaining=0` 后，下一轮扫描自动重试失败项。通过本服务写入已索引目录后，标题与正文随即更新，图片文字和向量要重新处理。其他设备或 Joplin 直接进行的更改需要重新扫描。限定访问范围时，缓存查询会另行核对实时元数据。
+
+### 限制可访问的笔记本
+
+默认可访问当前 Joplin 配置下的全部笔记。要缩小范围，先通过 `list_notebooks` 查到 ID，再在客户端现有的 `env` 表中添加下面的键。保留原有字段，不要重复定义 `env`。示例 ID 需要替换。
+
+```toml
+JOPLIN_ALLOW_NOTEBOOKS = "11111111111111111111111111111111,22222222222222222222222222222222"
+JOPLIN_DENY_NOTEBOOKS = "33333333333333333333333333333333"
+```
+
+可以只设其中一项。规则包含子目录，禁止优先。空值和格式错误会阻止启动，取消规则时删除对应的键。重启后检查 `health_check.restricted`，并确认列表和读取均符合预期。限定模式下，禁用全局标签列表、修改标签和新建顶级笔记本。规则限定通过此服务访问的内容，不会改变 Joplin 令牌权限，也不会删除已有本地副本。详见[安全说明](SECURITY.md)。
+
 ## 安装维护与排错
 
 | 菜单 | 对应命令（先激活虚拟环境） | 用途 |
@@ -69,11 +98,15 @@
 | 3 | `python manage.py diagnose` | 核对当前项目与 Codex 配置的路径、权限、端口和可选组件 |
 | 4 | `python manage.py index` | 批量索引及定时刷新 |
 | 5 | `python selftest.py` | 用合成数据离线自测，需要先安装 Python 依赖 |
+| 6 | `python manage.py check-update` | 查询 GitHub 上的新版本，仅提示下载地址 |
+| 7 | `python manage.py rollback` | 选择上一个可用安装目录，确认后以只读方式回退 |
 
-安装器只更新 `%CODEX_HOME%\config.toml` 中的 `[mcp_servers.joplin]` 及其子项。未指定 CODEX_HOME 时使用 `%USERPROFILE%\.codex\config.toml`。配置变更前会备份已有文件，并生成不含令牌的 `manual-config.toml` 便于核对。移动项目后请重新安装。需要回退时，退出客户端，从备份恢复 Joplin 段，保留其他后续修改。
+已装好依赖时，打开管理菜单会自动查询 GitHub 最新正式版本。设置环境变量 `JOPLIN_CHECK_UPDATES=0` 可以关闭自动检查。MCP 服务进程不会检查更新。升级时请保留旧版本的目录、虚拟环境与配置备份。菜单 7 只切换 Codex 启动入口，不回滚任何笔记或索引。启用范围限制时禁止回退到缺少该能力的版本。
 
-- **仍只有 28 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.1.0`。
-- **clipper_unavailable**　确认 Joplin 已启动。安装时会在本机 41184 至 41194 端口探测服务。如果有多个实例或端口特殊，在 CMD 执行 `set JOPLIN_PORT=41187`（换成实际端口），接着在同一窗口执行 `START.cmd`。运行时只用安装选定的端口。
+安装器只更新 `%CODEX_HOME%\config.toml` 中的 `[mcp_servers.joplin]` 及其子项。未指定 CODEX_HOME 时使用 `%USERPROFILE%\.codex\config.toml`。配置变更前会备份已有文件，并生成不含令牌的 `manual-config.toml` 便于核对。保留工具禁用清单、已有自定义数据目录、笔记本权限规则及超时等设置。移动项目后请重新安装。
+
+- **仍只有 28 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.2.0`。
+- **clipper_unavailable**　确认 Joplin 已启动。初次安装时会在本机 41184 至 41194 端口探测服务。升级时优先保留原有端口。如果有多个实例或端口特殊，在 CMD 执行 `set JOPLIN_PORT=41187`（换成实际端口），接着在同一窗口执行 `START.cmd`。运行时只用安装选定的端口。
 - **credential_or_api_error**　确认当前 Joplin 配置和令牌匹配。换令牌可在项目目录运行 `.venv\Scripts\python.exe -m keyring set joplin_mcp token`，然后重新安装。令牌不要发进聊天、工单或 Git。
 - **写入弹窗无法打开**　确认使用当前 Windows 用户的交互式桌面和含 tkinter 的 Python。写入失败时先核对 Joplin 实际结果。
 
@@ -105,5 +138,11 @@ python selftest.py
 | `START.cmd`、`manage.py` | Windows 安装、配置、诊断和定时索引 |
 | `server.py`、`runtime_config.py` | STDIO 入口、健康检查、文档、标签、配置和服务探测 |
 | `joplin_core.py` | Joplin API、附件、差异预览、本地确认与快照 |
+| `access.py`、`matching.py` | 目录范围、完整标识符与正则匹配 |
+| `updates.py`、`installer.nsi`、`build_release.py` | 版本检查、Windows 安装器与打包 |
 | `knowledge.py` | SQLite 增量索引、OCR、向量检索、关联与分类 |
 | `check.py`、`selftest.py`、`tests/` | 协议联调、离线回归测试和合成数据 |
+
+## 许可
+
+[MIT](LICENSE) · 社区独立项目，未获 Joplin 或 OpenAI 官方背书。

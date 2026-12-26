@@ -24,6 +24,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
+from access import Policy
 from runtime_config import base_url, get_port, local_data_dir, write_mode
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -37,6 +38,7 @@ _CLIENT = httpx.Client(trust_env=False, follow_redirects=False, timeout=15)
 atexit.register(_CLIENT.close)
 stream = _CLIENT.stream
 WRITE, WRITE_SOURCE = write_mode([], os.environ)
+POLICY = Policy.load()
 MAX_IMAGE = 4 * 1024 * 1024
 TOKEN = None
 
@@ -120,6 +122,7 @@ def list_notebooks() -> list[dict]:
         if not data.get("has_more"):
             break
         page += 1
+    nodes = POLICY.visible(nodes)
     for row in nodes.values():
         seen, parts, cur = set(), [], row["id"]
         while cur:
@@ -136,15 +139,42 @@ def list_notebooks() -> list[dict]:
 META = "id,title,parent_id,updated_time"
 
 
+def visible_folders():
+    return {item["id"] for item in list_notebooks()}
+
+
+def require_folder(fid):
+    if POLICY.restricted and (not fid or valid(fid) not in visible_folders()):
+        raise ValueError("笔记本不存在或不在允许范围内")
+
+
+def require_note(nid):
+    if POLICY.restricted:
+        meta = api("/notes/" + valid(nid), fields="id,parent_id")
+        require_folder(meta["parent_id"])
+
+
+def filter_page(result, folder=None):
+    if POLICY.restricted:
+        allowed = {folder} if folder else visible_folders()
+        result["items"] = [x for x in result["items"] if x.get("parent_id") in allowed]
+    return result
+
+
 @mcp.tool(annotations=ro)
 def list_notes(notebook_id: str, page: int = 1) -> dict:
     """列出指定笔记本直属笔记，不读正文。每页 20 条，has_more 为真时继续翻页。"""
-    return paged(
-        f"/folders/{valid(notebook_id)}/notes",
-        page,
-        META,
-        order_by="updated_time",
-        order_dir="DESC",
+    folder = valid(notebook_id)
+    require_folder(folder)
+    return filter_page(
+        paged(
+            f"/folders/{folder}/notes",
+            page,
+            META,
+            order_by="updated_time",
+            order_dir="DESC",
+        ),
+        folder,
     )
 
 
@@ -153,11 +183,15 @@ def search_notes(keyword: str, page: int = 1) -> dict:
     """按 Joplin 查询语法搜索笔记，返回标题等元数据。每页 20 条。"""
     if not keyword.strip():
         raise ValueError("搜索词不能为空")
-    return paged("/search", page, META, query=keyword)
+    return filter_page(paged("/search", page, META, query=keyword))
 
 
 def note(ident):
-    return api("/notes/" + valid(ident), fields=META + ",body,markup_language")
+    require_note(ident)
+    doc = api("/notes/" + valid(ident), fields=META + ",body,markup_language")
+    if POLICY.restricted:
+        require_folder(doc["parent_id"])
+    return doc
 
 
 @mcp.tool(annotations=ro)
@@ -177,6 +211,7 @@ def read_note(note_id: str, offset: int = 0, limit: int = 12000) -> dict:
 @mcp.tool(annotations=ro)
 def list_resources(note_id: str, page: int = 1) -> dict:
     """列出本篇笔记关联的附件 ID、标题、MIME、字节数。不会下载附件。"""
+    require_note(note_id)
     return paged(f"/notes/{valid(note_id)}/resources", page, "id,title,mime,size")
 
 
@@ -203,6 +238,8 @@ def read_image(note_id: str, resource_id: str, page: int = 1) -> Image:
 @mcp.tool(annotations=ro)
 def list_tags(page: int = 1) -> dict:
     """分页列出标签。可在 search_notes 中使用 tag:标签名。"""
+    if POLICY.restricted:
+        raise ValueError("限定笔记本时请用 note_tags 查询单篇标签")
     return paged("/tags", page, "id,title")
 
 
@@ -460,7 +497,10 @@ def audit_notebook(
     """扫描一个笔记本直属笔记。仅返回非空正文逐字相同的候选组和指向目标 ID 的常见 Joplin 引用。"""
     if not 1 <= max_pages <= 50:
         raise ValueError("max_pages 取 1~50")
+    require_folder(notebook_id)
     target = valid(target_note_id) if target_note_id else None
+    if target:
+        require_note(target)
     groups, links, seen = {}, [], set()
     for page in range(1, max_pages + 1):
         rows = paged(
@@ -469,7 +509,7 @@ def audit_notebook(
             META + ",body,markup_language",
             limit=20,
         )
-        for row in rows["items"]:
+        for row in filter_page(rows, valid(notebook_id))["items"]:
             if row["id"] in seen:
                 continue
             seen.add(row["id"])
@@ -649,12 +689,22 @@ def commit(pid, plan):
     current = note(nid)
     if any(current.get(k) != v for k, v in changes.items()):
         raise RuntimeError("写入已发送，读回不一致，勿自动重试")
-    return dict(saved=True, id=nid, updated_time=current["updated_time"], backup=backup)
+    # Joplin already accepted the write. An optional cache failure must never trigger a retry.
+    try:
+        from knowledge import refresh_written
+
+        index = refresh_written(current, old)
+    except Exception:
+        index = "refresh_required"
+    return dict(
+        saved=True, id=nid, updated_time=current["updated_time"], backup=backup, index=index
+    )
 
 
 @mcp.tool(annotations=ro)
 def list_backups(note_id: str) -> list[dict]:
     """本工具写入前的最近 30 条本地快照，不包含附件二进制。"""
+    require_note(note_id)
     pattern = valid(note_id) + "-*.json"
     files = {
         p.stem: p
@@ -673,11 +723,13 @@ def preview_restore(backup_id: str) -> dict:
     """预览将仍存在的笔记恢复到所选快照，恢复标题、目录及 Markdown 正文。"""
     if not re.fullmatch(r"[0-9a-f]{32}-[0-9a-f]{24}", backup_id):
         raise ValueError("快照编号错误")
+    require_note(backup_id[:32])
     candidates = (folder / (backup_id + ".json") for folder in backup_dirs())
     src = next((p for p in candidates if p.is_file() and not p.is_symlink()), None)
     if src is None:
         raise ValueError("未找到指定备份")
     saved = json.loads(src.read_text(encoding="utf8"))
+    require_folder(saved.get("parent_id"))
     nid = valid(saved["id"])
     if not backup_id.startswith(nid + "-"):
         raise ValueError("快照不匹配")

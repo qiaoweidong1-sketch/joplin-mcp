@@ -59,7 +59,15 @@ async def test(clip):
         if "--installed" in sys.argv
         else "0"
     }
-    for key in (cfg.PORT_KEY, cfg.OCR_KEY, "JOPLIN_DATA_DIR", "LOCALAPPDATA", "APPDATA"):
+    for key in (
+        cfg.PORT_KEY,
+        cfg.OCR_KEY,
+        "JOPLIN_ALLOW_NOTEBOOKS",
+        "JOPLIN_DENY_NOTEBOOKS",
+        "JOPLIN_DATA_DIR",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ):
         if key in os.environ:
             env[key] = os.environ[key]
     if not clip and "--installed" in sys.argv:

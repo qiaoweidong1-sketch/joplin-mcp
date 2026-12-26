@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_PORT = 41184
 CLIPPER_PORTS = range(DEFAULT_PORT, 41195)
 WRITE_FLAG = "JOPLIN_ENABLE_WRITE"

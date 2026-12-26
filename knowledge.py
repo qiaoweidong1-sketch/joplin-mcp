@@ -6,9 +6,12 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from array import array
+from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -16,6 +19,7 @@ import httpx
 
 import joplin_core as j
 from joplin_core import mcp, ro, valid
+from matching import pattern_results
 from runtime_config import MODEL, OLLAMA, local_data_dir
 
 HOME = local_data_dir()
@@ -41,6 +45,11 @@ def database():
             )
             db.execute("create table if not exists scans(folder text primary key, checked integer)")
             db.execute("create index if not exists docs_by_folder on docs(folder,id)")
+            db.execute("create table if not exists tracked(folder text primary key)")
+            db.execute("create table if not exists recheck(id text primary key)")
+            db.execute(
+                "create table if not exists failures(id text primary key, folder text, error text)"
+            )
             yield db
     finally:
         db.close()
@@ -128,74 +137,214 @@ def sources(row):
     return data, skipped
 
 
-@mcp.tool()
-def sync_index(notebook_id: str, batch_size: int = 20, refresh_ocr: bool = False) -> dict:
-    """索引指定笔记本直属笔记，比较元数据后增量更新并清理已移出项。remaining 非零时重复。OCR 后补时 refresh_ocr=true 开始新轮，后续用 false。"""
-    folder = valid(notebook_id)
-    if not 1 <= batch_size <= 100:
-        raise ValueError("batch_size 取 1~100")
-    j.path_for(folder)
+@contextmanager
+def visible_database(folder=""):
+    """Restrict every cache reader to live allowed documents, including old unscoped caches."""
+    if not j.POLICY.restricted:
+        with database() as db:
+            yield db
+        return
+    allowed = j.visible_folders()
+    if folder and valid(folder) not in allowed:
+        raise ValueError("笔记本不存在或不在允许范围内")
+    with database() as db:
+        present = {
+            r[0]
+            for r in db.execute(
+                "select distinct folder from docs union select folder from scans union select folder from failures"
+            )
+        }
+        targets = present & allowed
+        if folder:
+            targets &= {valid(folder)}
+        # A cached note may have moved across a boundary on another device.
+        db.execute("create temp table live(id text primary key,folder text,stamp integer)")
+        db.execute("create temp table permitted(folder text primary key)")
+        db.executemany("insert into permitted values(?)", [(f,) for f in targets])
+        for fid in targets:
+            listing = rows(
+                "/folders/" + valid(fid) + "/notes", j.META, order_by="id", order_dir="ASC"
+            )
+            db.executemany(
+                "insert or replace into live values(?,?,?)",
+                ((r["id"], fid, r["updated_time"]) for r in listing if r["parent_id"] == fid),
+            )
+        db.execute(
+            "create temp view docs as select d.* from main.docs d join live l using(id,folder,stamp)"
+        )
+        db.execute(
+            "create temp view scans as select s.* from main.scans s join permitted using(folder)"
+        )
+        db.execute(
+            "create temp view failures as select f.* from main.failures f join live l using(id,folder)"
+        )
+        yield db
+
+
+@dataclass
+class Scan:
+    todo: deque
+    total: int
+    removed: int
+    expires: float
+
+
+_SCANS = {}
+_LOCK = threading.RLock()
+
+
+def store_doc(db, row, data):
+    nid = row["id"]
+    db.execute("delete from docs where id=?", (nid,))
+    db.execute(
+        "insert into docs values(?,?,?,?,?)",
+        (nid, row["parent_id"], row["title"], row["updated_time"], int(time.time())),
+    )
+    db.executemany(
+        "insert into parts values(?,?,?,?,NULL)",
+        (
+            (nid, src, pos, text[pos : pos + 900])
+            for src, text in data.items()
+            for pos in range(0, max(1, len(text)), 800)
+        ),
+    )
+    db.execute("delete from failures where id=?", (nid,))
+    db.execute("delete from recheck where id=?", (nid,))
+
+
+def refresh_written(current, old):
+    """Update only opted-in directories. Rebuild OCR lazily, never reuse stale vectors."""
+    if not DB.is_file():
+        return "not_indexed"
+    nid = current["id"]
+    folder = current["parent_id"]
+    with _LOCK:
+        for fid in (folder, old.get("parent_id")):
+            _SCANS.pop((DB, fid), None)
+        with database() as db:
+            tracked = db.execute(
+                "select 1 from tracked where folder=? union select 1 from scans where folder=? union select 1 from docs where folder=? limit 1",
+                (folder, folder, folder),
+            ).fetchone()
+            if not tracked:
+                db.execute("delete from docs where id=?", (nid,))
+                db.execute("delete from failures where id=?", (nid,))
+                db.execute("delete from recheck where id=?", (nid,))
+                return "not_indexed"
+            store_doc(db, current, {"body": current.get("body") or ""})
+            db.execute("insert or ignore into recheck values(?)", (nid,))
+            return "updated"
+
+
+def begin_scan(folder, refresh_ocr):
     current = {
         r["id"]: r
         for r in rows("/folders/" + folder + "/notes", j.META, order_by="id", order_dir="ASC")
         if r["parent_id"] == folder
     }
     with database() as db:
+        db.execute("insert or ignore into tracked values(?)", (folder,))
         if refresh_ocr:
-            db.execute("update docs set stamp=-1 where folder=?", (folder,))
+            db.execute(
+                "insert or ignore into recheck select id from docs where folder=?", (folder,)
+            )
         known = dict(db.execute("select id,stamp from docs where folder=?", (folder,)))
         removed = known.keys() - current.keys()
         db.executemany("delete from docs where id=? and folder=?", [(n, folder) for n in removed])
-        todo = [n for n, r in current.items() if known.get(n) != r["updated_time"]]
+        db.executemany("delete from recheck where id=?", [(n,) for n in removed])
+        db.execute("delete from failures where folder=?", (folder,))
+        pending = {r[0] for r in db.execute("select id from recheck")}
+        todo = deque(
+            r for n, r in current.items() if n in pending or known.get(n) != r["updated_time"]
+        )
         db.execute("delete from scans where folder=?", (folder,))
-    start = time.monotonic()
-    done = missing = 0
-    # Keep the connection, never the write lock, open during Joplin/OCR requests.
-    with database() as db:
-        for nid in todo[:batch_size]:
-            if time.monotonic() - start > 100:
-                break
-            r = current[nid]
-            data, miss = sources(r)
-            missing += miss
-            with db:
-                db.execute("delete from docs where id=?", (nid,))
-                db.execute(
-                    "insert into docs values(?,?,?,?,?)",
-                    (nid, folder, r["title"], r["updated_time"], int(time.time())),
-                )
-                db.executemany(
-                    "insert into parts values(?,?,?,?,NULL)",
-                    (
-                        (nid, src, pos, text[pos : pos + 900])
-                        for src, text in data.items()
-                        for pos in range(0, max(1, len(text)), 800)
-                    ),
-                )
-            done += 1
-        if len(todo) == done:
-            db.execute("insert or replace into scans values(?,?)", (folder, int(time.time())))
-    return dict(
-        total=len(current),
-        updated=done,
-        removed=len(removed),
-        remaining=len(todo) - done,
-        images_without_text_this_batch=missing,
-    )
+    return Scan(todo, len(current), len(removed), time.monotonic() + 600)
+
+
+@mcp.tool()
+def sync_index(notebook_id: str, batch_size: int = 20, refresh_ocr: bool = False) -> dict:
+    """分批增量扫描直属笔记。remaining 非零时继续，后续批次不要再设 refresh_ocr。失败项下轮自动重试。"""
+    folder = valid(notebook_id)
+    if not 1 <= batch_size <= 100:
+        raise ValueError("batch_size 取 1~100")
+    j.path_for(folder)
+    with _LOCK:
+        for key, work in list(_SCANS.items()):
+            if work.expires <= time.monotonic():
+                _SCANS.pop(key, None)
+        key = (DB, folder)
+        if refresh_ocr or key not in _SCANS:
+            _SCANS[key] = begin_scan(folder, refresh_ocr)
+        scan = _SCANS[key]
+        start = time.monotonic()
+        done = missing = 0
+        failed = []
+        with database() as db:
+            for _ in range(min(batch_size, len(scan.todo))):
+                if time.monotonic() - start > 100:
+                    break
+                r = scan.todo[0]
+                nid = r["id"]
+                try:
+                    data, miss = sources(r)
+                    with db:
+                        store_doc(db, r, data)
+                    missing += miss
+                    done += 1
+                except (
+                    RuntimeError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    OSError,
+                    subprocess.SubprocessError,
+                ) as exc:
+                    with db:
+                        # A concurrently refreshed newer record must survive an old scan.
+                        db.execute(
+                            "delete from docs where id=? and folder=? and stamp<=?",
+                            (nid, folder, r["updated_time"]),
+                        )
+                        db.execute(
+                            "insert or replace into failures values(?,?,?)",
+                            (nid, folder, type(exc).__name__),
+                        )
+                    if not j.POLICY.restricted:
+                        failed.append({"id": nid, "error": type(exc).__name__})
+                scan.todo.popleft()
+            failures = db.execute(
+                "select count(*) from failures where folder=?", (folder,)
+            ).fetchone()[0]
+            if not scan.todo and not failures:
+                db.execute("insert or replace into scans values(?,?)", (folder, int(time.time())))
+        removed, scan.removed = scan.removed, 0
+        if scan.todo:
+            scan.expires = time.monotonic() + 600
+        else:
+            _SCANS.pop(key, None)
+        return dict(
+            total=scan.total,
+            updated=done,
+            removed=removed,
+            remaining=len(scan.todo),
+            failed=failures,
+            failures_this_batch=failed,
+            images_without_text_this_batch=missing,
+        )
 
 
 @mcp.tool(annotations=ro)
 def index_status() -> dict:
     """本机各目录已缓存笔记数、OCR 分块数、缺失向量数、最后完整扫描时间（Unix 秒）。"""
-    with database() as db:
+    with visible_database() as db:
         result = [
             dict(x)
             for x in db.execute("""
-            with folders as (select folder from docs union select folder from scans)
+            with folders as (select folder from docs union select folder from scans union select folder from failures)
             select f.folder,count(distinct d.id) notes,
                 count(case when p.src!='body' then 1 end) ocr_chunks,
                 count(case when p.doc is not null and p.vec is null then 1 end) pending_vectors,
-                s.checked last_complete
+                (select count(*) from failures e where e.folder=f.folder) failed, s.checked last_complete
             from folders f left join docs d on d.folder=f.folder
             left join parts p on d.id=p.doc left join scans s on s.folder=f.folder
             group by f.folder order by f.folder""")
@@ -207,15 +356,16 @@ def index_status() -> dict:
 def build_vectors(notebook_id: str, batch_size: int = 16) -> dict:
     """仅在用户同意后，将已索引目录的缺失分块提交到本机 Ollama bge-m3。按 remaining 重复。"""
     folder = valid(notebook_id)
+    j.require_folder(folder)
     if not 1 <= batch_size <= 64:
         raise ValueError("每批 1~64")
-    with database() as db:
+    with visible_database(folder) as db:
         items = db.execute(
             "select p.*,d.title from parts p join docs d on d.id=p.doc where d.folder=? and vec is null limit ?",
             (folder, batch_size),
         ).fetchall()
     vecs = embed([r["title"] + "\n" + r["txt"] for r in items]) if items else []
-    with database() as db:
+    with visible_database(folder) as db:
         for r, v in zip(items, vecs):
             db.execute(
                 "update parts set vec=? where doc=? and src=? and pos=? and txt=? and exists(select 1 from docs where id=? and title=?)",
@@ -233,10 +383,15 @@ def words(text):
     return set(re.findall(r"[a-z0-9_]+", text) + re.findall(r"(?=([一-鿿]{2}))", text))
 
 
-def rank(query, folder="", mode="auto", limit=6, ocr_only=False, exclude=""):
-    if not query.strip() or mode not in ("auto", "semantic", "keyword") or not 1 <= limit <= 30:
-        raise ValueError("查询不能为空，模式 auto/semantic/keyword，limit 取 1~30")
-    query = query.strip()
+def rank(query, folder="", mode="auto", limit=6, ocr_only=False, exclude="", case_sensitive=True):
+    if (
+        not query.strip()
+        or mode not in ("auto", "semantic", "keyword", "exact", "regex")
+        or not 1 <= limit <= 30
+    ):
+        raise ValueError("查询不能为空，模式 auto/semantic/keyword/exact/regex，limit 取 1~30")
+    if mode not in ("exact", "regex"):
+        query = query.strip()
     lower_query = query.lower()
     where = "where 1=1"
     params = []
@@ -245,9 +400,14 @@ def rank(query, folder="", mode="auto", limit=6, ocr_only=False, exclude=""):
         params.append(valid(folder))
     if ocr_only:
         where += " and src!='body'"
-    with database() as db:
+    with visible_database(folder) as db:
         base = " from parts p join docs d on d.id=p.doc " + where
         total, ready = db.execute("select count(*),count(vec)" + base, params).fetchone()
+        if mode in ("exact", "regex"):
+            items = pattern_results(
+                db, base, params, query, mode, limit, ocr_only, exclude, case_sensitive
+            )
+            return dict(mode=mode, indexed_chunks=total, vector_chunks=ready, items=items)
         vector = None
         if mode == "semantic" and not ready:
             raise ValueError("先 sync_index 和 build_vectors")
@@ -306,10 +466,15 @@ def rank(query, folder="", mode="auto", limit=6, ocr_only=False, exclude=""):
 
 @mcp.tool(annotations=ro)
 def semantic_search(
-    query: str, notebook_id: str = "", mode: str = "auto", limit: int = 6, ocr_only: bool = False
+    query: str,
+    notebook_id: str = "",
+    mode: str = "auto",
+    limit: int = 6,
+    ocr_only: bool = False,
+    case_sensitive: bool = True,
 ) -> dict:
-    """搜索已索引快照，每篇取最相关分块。source=body 或图片ID。auto 无向量时回退关键词。引用前核对原笔记。"""
-    return rank(query, notebook_id, mode, limit, ocr_only)
+    """搜索本地索引。auto 混合检索，keyword 关键词，semantic 向量，exact 完整标识符，regex 正则。后两种默认区分大小写，返回 match_offset。"""
+    return rank(query, notebook_id, mode, limit, ocr_only, case_sensitive=case_sensitive)
 
 
 @mcp.tool(annotations=ro)
@@ -318,7 +483,7 @@ def related_notes(note_id: str, limit: int = 5) -> dict:
     nid = valid(note_id)
     r = j.note(nid)
     outgoing = set(re.findall(r":/([a-f0-9]{32})", (r["body"] or "").lower()))
-    with database() as db:
+    with visible_database() as db:
         links = [
             dict(x)
             for x in db.execute(
@@ -358,10 +523,11 @@ def plan_organization(notebook_id: str, rules: dict[str, str], page: int = 1) ->
     """按关键词→已有目标笔记本 ID 映射，对索引中每页 10 篇生成分类建议。多个目标冲突时只提示。标题建议取首个 Markdown 标题。"""
     if not rules or page < 1:
         raise ValueError("需提供规则和正页码")
+    j.require_folder(notebook_id)
     paths = {x["id"]: x["path"] for x in j.list_notebooks()}
     if any(not k.strip() or v not in paths for k, v in rules.items()):
         raise ValueError("关键词为空或目标不存在")
-    with database() as db:
+    with visible_database() as db:
         docs = db.execute(
             "select * from docs where folder=? order by id limit 11 offset ?",
             (valid(notebook_id), (page - 1) * 10),

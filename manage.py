@@ -13,7 +13,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import tomlkit
+
 import runtime_config as cfg
+import updates
+from access import ALLOW, DENY, Policy
 
 try:
     import tomllib
@@ -39,29 +43,112 @@ env = {{ JOPLIN_ENABLE_WRITE = "{int(write)}", JOPLIN_OCR_LANG = "{lang}", JOPLI
 '''
 
 
+EXTRA_KEYS = ("JOPLIN_DATA_DIR", ALLOW, DENY)
+
+
 def merge(raw, section):
-    old = tomllib.loads(raw)
-    lines = raw.splitlines(keepends=True)
-    keep = []
-    skip = False
-    for line in lines:
-        if re.match(r'^\s*\[\[?\s*["\'\w-]', line):
-            skip = bool(re.match(r"^\s*\[\s*mcp_servers\s*\.\s*joplin\s*[.\]]", line))
-        if not skip:
-            keep.append(line)
-    head = "".join(keep).rstrip()
-    text = (head + "\n\n" if head else "") + section
-    new = tomllib.loads(text)
-    if new["mcp_servers"].pop("joplin") != tomllib.loads(section)["mcp_servers"]["joplin"]:
-        raise ValueError("配置冲突")
-    old.setdefault("mcp_servers", {}).pop("joplin", None)
-    if old != new:
-        raise ValueError("其他设置可能变化，已停止")
+    """Update only the fields owned by setup, even with quoted keys or a nested env table."""
+    before = tomllib.loads(raw)
+    incoming = tomllib.loads(section)["mcp_servers"]["joplin"]
+    old = before.get("mcp_servers", {}).get("joplin")
+    if old is None:
+        text = (raw.rstrip() + "\n\n" if raw.strip() else "") + section
+        expected = incoming
+    else:
+        if "url" in old:
+            raise ValueError("已存在同名 HTTP 服务，请先核对配置。")
+        from copy import deepcopy
+
+        expected = deepcopy(old)
+        doc = tomlkit.parse(raw)
+        dest = doc["mcp_servers"]["joplin"]
+        for key, val in incoming.items():
+            if key == "env":
+                if key not in dest:
+                    dest[key] = tomlkit.inline_table()
+                for name, value in val.items():
+                    if dest[key].get(name) != value:
+                        dest[key][name] = value
+                expected.setdefault("env", {}).update(val)
+            elif key in ("command", "args") or key not in old:
+                if dest.get(key) != val:
+                    dest[key] = val
+                expected[key] = val
+        text = tomlkit.dumps(doc)
+    before.setdefault("mcp_servers", {})["joplin"] = expected
+    if tomllib.loads(text) != before:
+        raise ValueError("检测到其他设置可能变化，已停止")
     return text
 
 
+def apply_environment(opts):
+    for key in (cfg.PORT_KEY, cfg.OCR_KEY, *EXTRA_KEYS):
+        if key in opts.get("env", {}):
+            os.environ[key] = opts["env"][key]
+    Policy.load()
+    cfg.local_data_dir()
+
+
+def rollback():
+    """Switch only the entry point to the previous locally installed version."""
+    current = read_settings()
+    if not current or not current.get("args"):
+        raise ValueError("没有可回退的本机配置。")
+    apply_environment(current)
+    restricted = Policy.load().restricted
+    for path in sorted(CFG.parent.glob("config.toml.before-joplin-*"), reverse=True):
+        if path.is_symlink() or not path.is_file():
+            continue
+        old = (
+            tomllib.loads(path.read_text(encoding="utf-8-sig"))
+            .get("mcp_servers", {})
+            .get("joplin", {})
+        )
+        if not old.get("args") or not old.get("command"):
+            continue
+        script = Path(old["args"][0])
+        exe = Path(old["command"])
+        if script == Path(current["args"][0]) or script.name != "server.py":
+            continue
+        if (
+            not script.is_absolute()
+            or not exe.is_absolute()
+            or not script.is_file()
+            or not exe.is_file()
+        ):
+            continue
+        expected = (
+            script.parent / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        )
+        if exe != expected or not (script.parent / "joplin_core.py").is_file():
+            continue
+        if restricted and not (script.parent / "access.py").is_file():
+            raise ValueError("旧版不支持笔记本访问限制，已停止回退。")
+        print("将改为", script, "并恢复为只读。备份与笔记不会改变。")
+        if input("确认该旧版本可信并回退？[y/N] ").strip().lower() != "y":
+            print("已取消")
+            return
+        if read_settings() != current:
+            raise ValueError("配置已变化，请重新核对")
+        section = tomlkit.parse(settings(False, os.environ.get(cfg.OCR_KEY, "")))
+        entry = section["mcp_servers"]["joplin"]
+        entry["command"] = str(exe)
+        entry["args"] = [str(script), "--read-only"]
+        update_config(CFG, tomlkit.dumps(section))
+        print("已回退，请重启 Codex。")
+        return
+    raise ValueError("未找到仍在本机的其他已安装版本。请保留旧目录与配置备份。")
+
+
 def install(write):
+    pinned = os.environ.get(cfg.PORT_KEY)
+    previous = read_settings()
+    apply_environment(previous)
+    # Keep the configured profile pinned on upgrades, unless explicitly overridden.
+
     os.environ["JOPLIN_ENABLE_WRITE"] = str(int(write))
+    if pinned is not None:
+        os.environ[cfg.PORT_KEY] = pinned
     port = cfg.discover_port()
     os.environ[cfg.PORT_KEY] = str(port)
     import keyring
@@ -109,12 +196,21 @@ def install(write):
             lang = "+".join(x for x in ("chi_sim", "eng") if x in langs)
         except Exception:
             pass
+    lang = previous.get("env", {}).get(cfg.OCR_KEY, "") or lang
     os.environ["JOPLIN_OCR_LANG"] = lang
     subprocess.run([str(PY), str(HERE / "check.py"), "--installed"], check=True)
-    section = settings(write, lang)
+    if read_settings() != previous:
+        raise ValueError("检查期间配置已变更，请重新核对")
+    doc = tomlkit.parse(settings(write, lang))
+    for key in EXTRA_KEYS:
+        if key in os.environ:
+            doc["mcp_servers"]["joplin"]["env"][key] = os.environ[key]
+    section = tomlkit.dumps(doc)
     (HERE / "manual-config.toml").write_text(section, encoding="utf8")
     update_config(CFG, section)
     print("已配置", CFG, "写入模式", write, "OCR", lang or "Joplin")
+    if previous.get("enabled") is False:
+        print("已保留 enabled=false，需手动启用此服务。")
     print("请完全退出桌面端并重新打开本地会话。")
 
 
@@ -146,10 +242,7 @@ def update_config(path, section):
 
 def indexing():
     if CFG.exists():
-        opts = read_settings()
-        for key in (cfg.OCR_KEY, cfg.PORT_KEY):
-            if key in opts.get("env", {}):
-                os.environ[key] = opts["env"][key]
+        apply_environment(read_settings())
     import knowledge as k
 
     books = k.j.list_notebooks()
@@ -224,6 +317,8 @@ def diagnose():
     if opts.get("enabled") is False:
         print("注意：Codex 中已禁用此 MCP。")
     flags = args[1:] if configured else ["--read-only"]
+    if configured:
+        apply_environment(opts)
     write, source = cfg.write_mode(flags, env)
     for key in (cfg.WRITE_FLAG, cfg.PORT_KEY, cfg.OCR_KEY):
         if configured and key in env:
@@ -242,10 +337,17 @@ def diagnose():
 def main(argv=None):
     parser = argparse.ArgumentParser(description="安装和检查 Joplin MCP。默认只读。")
     parser.add_argument(
-        "command", choices=("readonly", "write", "diagnose", "index"), nargs="?", default="readonly"
+        "command",
+        choices=("readonly", "write", "diagnose", "index", "check-update", "rollback"),
+        nargs="?",
+        default="readonly",
     )
     name = parser.parse_args(argv).command
-    if name == "diagnose":
+    if name == "check-update":
+        updates.check()
+    elif name == "rollback":
+        rollback()
+    elif name == "diagnose":
         diagnose()
     elif name == "index":
         indexing()

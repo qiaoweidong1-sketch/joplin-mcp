@@ -43,7 +43,11 @@ def diagnostics():
             status = "ok"
         except Exception:
             status = "credential_or_api_error"
-    backups = {p.stem for folder in j.backup_dirs() for p in folder.glob("*.json")}
+    backups = (
+        set()
+        if j.POLICY.restricted
+        else {p.stem for folder in j.backup_dirs() for p in folder.glob("*.json")}
+    )
     return dict(
         build="JoplinHome",
         version=cfg.VERSION,
@@ -52,7 +56,8 @@ def diagnostics():
         port=j.PORT,
         write=j.WRITE,
         write_source=j.WRITE_SOURCE,
-        backup_count=len(backups),
+        restricted=j.POLICY.restricted,
+        backup_count=None if j.POLICY.restricted else len(backups),
         documents=all(find_spec(x) for x in ("pypdf", "docx", "openpyxl", "pypdfium2")),
         tesseract_languages=k.OCR_LANG,
         ollama=cfg.ollama_status(),
@@ -71,6 +76,7 @@ async def health_check() -> dict[str, object]:
 @mcp.tool(annotations=ro)
 def note_tags(note_id: str) -> list[dict]:
     """查看笔记已有标签。"""
+    j.require_note(note_id)
     return list(k.rows("/notes/" + valid(note_id) + "/tags", "id,title"))
 
 
@@ -82,11 +88,13 @@ if j.WRITE:
         title = title.strip()
         if not title or not title.isprintable():
             raise ValueError("名称无效")
+        j.require_folder(parent_id)
         prefix = j.path_for(parent_id) if parent_id else "根目录"
         if any(r["title"] == title and r["parent_id"] == parent_id for r in j.list_notebooks()):
             raise ValueError("已有同名目录")
         if not j.confirm("新建笔记本", prefix + " / " + title):
             return {"saved": False}
+        j.require_folder(parent_id)
         data = {"title": title}
         if parent_id:
             data["parent_id"] = valid(parent_id)
@@ -96,6 +104,8 @@ if j.WRITE:
     @mcp.tool()
     def add_tag(note_id: str, title: str) -> dict:
         """本地审核后将一个标签加到笔记，必要时创建新标签。不会移除原标签。"""
+        if j.POLICY.restricted:
+            raise ValueError("限定笔记本时不修改全局标签")
         nid = valid(note_id)
         title = title.strip()
         if not title or not title.isprintable():
