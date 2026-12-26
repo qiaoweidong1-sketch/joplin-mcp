@@ -1,0 +1,263 @@
+"""Regression cases for multi-device use. No requests to users' services."""
+
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+
+import joplin_core as j
+import knowledge as k
+import manage
+import server
+import updates
+from access import ALLOW, DENY, Policy
+
+A, B, C, N, M, D = ("1" * 32, "2" * 32, "3" * 32, "4" * 32, "5" * 32, "6" * 32)
+
+
+def row(n=N, folder=A, body="oldvalue"):
+    return dict(id=n, parent_id=folder, title="Demo", updated_time=10, body=body, markup_language=1)
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.notes = {N: row()}
+        self.books = [
+            dict(id=A, parent_id="", title="A"),
+            dict(id=B, parent_id=A, title="B"),
+            dict(id=C, parent_id=B, title="C"),
+            dict(id=D, parent_id="", title="D"),
+        ]
+        self.listings = 0
+        for p in (
+            patch.object(k, "DB", self.tmp / "notes.sqlite3"),
+            patch.object(j, "ROOT", self.tmp),
+            patch.object(j, "plans", {}),
+            patch.object(j, "confirm", return_value=True),
+            patch.object(j, "POLICY", Policy.load({})),
+            patch.object(k, "_SCANS", {}),
+            patch.object(j, "WRITE", True),
+            patch.object(j, "api", side_effect=self.api),
+            patch.object(
+                httpx.HTTPTransport, "handle_request", side_effect=AssertionError("no HTTP")
+            ),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def api(self, path, method="GET", payload=None, **opts):
+        if path == "/folders":
+            return dict(items=self.books, has_more=False)
+        if path == "/search":
+            return dict(items=list(self.notes.values()), has_more=False)
+        if path.startswith("/folders/") and path.endswith("/notes"):
+            self.listings += 1
+            entries = [n for n in self.notes.values() if n["parent_id"] == path.split("/")[2]]
+            i = (opts["page"] - 1) * opts["limit"]
+            end = i + opts["limit"]
+            return dict(items=entries[i:end], has_more=len(entries) > end)
+        if path.endswith("/resources"):
+            return dict(items=[], has_more=False)
+        if path.startswith("/notes/"):
+            doc = self.notes[path.split("/")[2]]
+            if method == "PUT":
+                doc.update(payload)
+                doc["updated_time"] += 1
+                return doc.copy()
+            return {f: doc[f] for f in opts["fields"].split(",")}
+        raise AssertionError(path)
+
+    def test_thousand_notes_one_listing_per_page(self):
+        self.notes = {f"{i:032x}": row(f"{i:032x}") for i in range(1000)}
+        with patch.object(k, "sources", return_value=({"body": "Example"}, 0)):
+            for i in range(50):
+                result = k.sync_index(A)
+                self.assertEqual(result["remaining"], 1000 - 20 * (i + 1))
+            self.assertEqual(self.listings, 10)
+            self.assertEqual(k.sync_index(A)["updated"], 0)
+            self.assertEqual(self.listings, 20)
+
+    def test_bad_note_does_not_starve_rest_and_is_retried(self):
+        self.notes = {f"{i:032x}": row(f"{i:032x}") for i in range(10)}
+        bad = list(self.notes)[3]
+
+        def download(d):
+            if d["id"] == bad:
+                raise RuntimeError("simulated failure")
+            return {"body": "body"}, 0
+
+        with patch.object(k, "sources", side_effect=download):
+            result = k.sync_index(A)
+        self.assertEqual((result["updated"], result["failed"], result["remaining"]), (9, 1, 0))
+        self.assertNotIn("simulated failure", str(result))
+        self.assertEqual(result["failures_this_batch"][0]["id"], bad)
+        self.assertEqual(k.index_status()["folders"][0]["failed"], 1)
+        retry = k.sync_index(A)
+        self.assertEqual((retry["updated"], retry["failed"]), (1, 0))
+        self.assertEqual(k.index_status()["folders"][0]["notes"], 10)
+
+    def test_after_edit_and_move(self):
+        k.sync_index(A)
+        k.sync_index(B)
+        plan = j.preview_note("replace", N, 10, text="newvalue", old_text="oldvalue")
+        result = j.submit([plan["plan_id"]])
+        self.assertEqual(result["completed"][0]["index"], "updated")
+        self.assertFalse(k.semantic_search("oldvalue", mode="keyword")["items"])
+        self.assertTrue(k.semantic_search("newvalue", mode="exact")["items"])
+        plan = j.preview_note("organize", N, 11, notebook_id=B)
+        j.submit([plan["plan_id"]])
+        self.assertFalse(k.semantic_search("newvalue", A)["items"])
+        self.assertTrue(k.semantic_search("newvalue", B)["items"])
+        plan = j.preview_note("organize", N, 12, notebook_id=D)
+        j.submit([plan["plan_id"]])
+        self.assertFalse(k.semantic_search("newvalue")["items"])
+
+    def test_cache_failure_does_not_report_write_failure(self):
+        plan = j.preview_note("append", N, 10, text="new")
+        with patch.object(k, "refresh_written", side_effect=OSError("disk")):
+            result = j.submit([plan["plan_id"]])
+        self.assertTrue(result["saved"])
+        self.assertEqual(result["completed"][0]["index"], "refresh_required")
+        self.assertEqual(self.notes[N]["updated_time"], 11)
+
+    def test_identifier_boundaries_and_regex(self):
+        self.notes[N]["body"] = "arvalid rvalid_q RVALID"
+        self.notes[M] = row(M, body="x " * 399 + "rvalid <= 1;")
+        k.sync_index(A)
+
+        def found(q, **kwargs):
+            return k.semantic_search(q, **kwargs)["items"]
+
+        exact = found("rvalid", mode="exact")
+        self.assertEqual([(r["id"], r["match_offset"]) for r in exact], [(M, 798)])
+        self.assertEqual(len(found("rvalid", mode="exact", case_sensitive=False)), 2)
+        self.assertEqual(len(found(r"rva\w+\s*<=\s*1", mode="regex")), 1)
+        self.assertFalse(found("ready", mode="exact"))
+        self.assertRaises(ValueError, found, "[", mode="regex")
+        self.assertRaises(ValueError, found, "x" * 513, mode="regex")
+        self.assertEqual(len(found("Demo", mode="exact")), 2)
+
+    def test_scope_includes_descendants_and_excludes_denied_subtrees(self):
+        j.POLICY = Policy.load({ALLOW: A, DENY: C})
+        self.assertEqual(j.visible_folders(), {A, B})
+        j.POLICY = Policy.load({ALLOW: B, DENY: A})
+        self.assertFalse(j.list_notebooks())
+        j.POLICY = Policy.load({ALLOW: B})
+        self.assertEqual(j.list_notebooks()[0]["path"], "B")
+        self.books[0]["parent_id"] = C
+        self.assertFalse(j.list_notebooks())
+
+    def test_scope_cannot_be_empty_or_malformed(self):
+        for invalid in ("", "   ", "abc", A + ",", A + ",*"):
+            self.assertRaises(ValueError, Policy.load, {ALLOW: invalid})
+
+    def test_scoped_live_api_and_destinations(self):
+        self.notes[M] = row(M, D)
+        j.POLICY = Policy.load({ALLOW: A, DENY: C})
+        self.assertEqual([n["id"] for n in j.search_notes("demo")["items"]], [N])
+        for fn, args in [
+            (j.read_note, [M]),
+            (j.list_notes, [D]),
+            (j.list_resources, [M]),
+            (j.list_backups, [M]),
+            (j.audit_notebook, [C]),
+            (j.list_links, [M]),
+            (server.note_tags, [M]),
+            (j.list_tags, []),
+            (k.sync_index, [D]),
+            (k.build_vectors, [D]),
+        ]:
+            self.assertRaises(ValueError, fn, *args)
+        self.assertRaises(ValueError, j.preview_note, "organize", N, 10, notebook_id=C)
+        self.assertRaises(ValueError, j.preview_note, "create", title="X", notebook_id=D)
+        plan = j.preview_note("append", N, 10, text="X")
+        self.notes[N]["parent_id"] = D
+        self.assertRaises(ValueError, j.submit, [plan["plan_id"]])
+        self.assertEqual(self.notes[N]["updated_time"], 10)
+
+    def test_private_notebook_cannot_leak_through_old_index(self):
+        self.notes[M] = row(M, D, "privateword")
+        k.sync_index(A)
+        k.sync_index(D)
+        j.POLICY = Policy.load({ALLOW: A})
+        self.assertFalse(k.semantic_search("privateword")["items"])
+        self.assertEqual(len(k.index_status()["folders"]), 1)
+        self.assertEqual(k.semantic_search("oldvalue")["items"][0]["id"], N)
+        self.notes[N]["parent_id"] = D
+        self.assertFalse(k.semantic_search("oldvalue")["items"])
+        self.assertFalse(k.plan_organization(A, {"oldvalue": B})["items"])
+        with patch.object(k, "embed") as embed:
+            self.assertEqual(k.build_vectors(A)["processed"], 0)
+            embed.assert_not_called()
+
+    def test_config_preserves_user_settings(self):
+        raw = (
+            '[mcp_servers."joplin"]\nenabled=false\nstartup_timeout_sec=95\n'
+            'disabled_tools=["export_resource"]\n[mcp_servers.joplin.env]\n'
+            f'JOPLIN_ALLOW_NOTEBOOKS="{A}"\nJOPLIN_DATA_DIR="D:/Temp/MCP"\n'
+            '# keep this comment\n[mcp_servers.other]\ncommand="test"\n'
+        )
+        section = manage.settings(False, "eng", 41189)
+        result = manage.merge(raw, section)
+        self.assertIn("# keep this comment", result)
+        self.assertEqual(manage.merge(result, section), result)
+        entry = manage.tomllib.loads(result)["mcp_servers"]["joplin"]
+        self.assertEqual(entry["disabled_tools"], ["export_resource"])
+        self.assertEqual(entry["env"][ALLOW], A)
+        self.assertEqual(entry["env"]["JOPLIN_DATA_DIR"], "D:/Temp/MCP")
+        self.assertEqual(entry["env"]["JOPLIN_PORT"], "41189")
+        self.assertEqual(entry["startup_timeout_sec"], 95)
+        self.assertFalse(entry["enabled"])
+
+    def test_rollback_repoints_only_joplin_in_read_only_mode(self):
+        config = self.tmp / "config.toml"
+        exe = self.tmp / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+        for name in ("server.py", "joplin_core.py"):
+            (self.tmp / name).touch()
+        section = manage.tomlkit.parse(manage.settings(True))
+        opts = section["mcp_servers"]["joplin"]
+        opts["command"] = str(exe)
+        opts["args"] = [str(self.tmp / "server.py"), "--write"]
+        config.with_name("config.toml.before-joplin-test").write_text(
+            manage.tomlkit.dumps(section), encoding="utf8"
+        )
+        config.write_text('title="keep"\n' + manage.settings(True), encoding="utf8")
+        with (
+            patch.object(manage, "CFG", config),
+            patch("builtins.input", return_value="y"),
+            patch.dict(os.environ),
+            redirect_stdout(StringIO()),
+        ):
+            manage.rollback()
+        data = manage.tomllib.loads(config.read_text(encoding="utf8"))
+        self.assertEqual(data["title"], "keep")
+        self.assertEqual(
+            data["mcp_servers"]["joplin"]["args"], [str(self.tmp / "server.py"), "--read-only"]
+        )
+
+    def test_notifier_ignores_untrusted_metadata_and_can_be_disabled(self):
+        self.assertGreater(updates.version_key("v1.10.0"), updates.version_key("v1.9.9"))
+        with patch("httpx.get") as request:
+            with patch.dict(os.environ, {"JOPLIN_CHECK_UPDATES": "0"}):
+                updates.check(automatic=True)
+            request.assert_not_called()
+            request.return_value.json.return_value = {
+                "tag_name": "v99.0.0",
+                "html_url": "https://example.org",
+            }
+            with redirect_stdout(StringIO()) as out:
+                updates.check()
+            self.assertIn(updates.URL, out.getvalue())
+            self.assertNotIn("example.org", out.getvalue())
+            request.return_value.json.return_value = {"tag_name": "not a version"}
+            self.assertRaises(ValueError, updates.latest)

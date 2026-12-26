@@ -229,7 +229,7 @@ class LocalIndex(unittest.TestCase):
                 k, "sources", side_effect=[({"body": "sample"}, 0), RuntimeError("offline")]
             ),
         ):
-            self.assertRaises(RuntimeError, k.sync_index, F)
+            self.assertEqual(k.sync_index(F)["failed"], 1)
             status = k.index_status()["folders"][0]
             self.assertEqual(status["notes"], 1)
             self.assertIsNone(status["last_complete"])
