@@ -1,10 +1,17 @@
 """In-process fixtures only, with the same entry point a real client launches."""
 
+import json
 import runpy
 import sys
 import types
 
 import httpx
+
+A, B = "a" * 32, "b" * 32
+books = {
+    A: dict(id=A, title="收件箱", parent_id="", updated_time=1),
+    B: dict(id=B, title="工作", parent_id="", updated_time=1),
+}
 
 
 def mock(request):
@@ -15,9 +22,20 @@ def mock(request):
     if request.url.path == "/ping":
         assert "token" not in request.url.params
         return httpx.Response(200, text="JoplinClipperServer")
-    assert request.url.path == "/folders"
     assert request.url.params.get("token") == "synthetic-key"
-    return httpx.Response(200, json={"items": [], "has_more": False})
+    if request.method == "PUT":
+        assert request.url.path == "/folders/" + A
+        attrs = json.loads(request.content)
+        assert set(attrs) <= {"title", "parent_id"}
+        books[A].update(attrs)
+        books[A]["updated_time"] += 1
+        return httpx.Response(200, json=books[A])
+    assert request.url.path == "/folders" and request.method == "GET"
+    # The server has already parsed its real command line and registered its tools.
+    import joplin_core
+
+    joplin_core.confirm = lambda *args: True
+    return httpx.Response(200, json={"items": list(books.values()), "has_more": False})
 
 
 if __name__ == "__main__":
