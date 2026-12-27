@@ -140,9 +140,26 @@ def rollback():
     raise ValueError("未找到仍在本机的其他已安装版本。请保留旧目录与配置备份。")
 
 
+def inherited_write_mode(previous):
+    """Keep an explicitly enabled local mode. Fresh or unrecognized setups stay read-only."""
+    args = previous.get("args", [])
+    return (
+        previous.get("enabled", True) is True
+        and isinstance(args, list)
+        and len(args) == 2
+        and Path(args[0]).name == "server.py"
+        and args[1] == "--write"
+        and not previous.get("url")
+    )
+
+
 def install(write):
     pinned = os.environ.get(cfg.PORT_KEY)
     previous = read_settings()
+    if write is None:
+        # Never infer permission from the ambient environment on an unattended upgrade.
+        write = inherited_write_mode(previous)
+        print("沿用本机已开启的写入模式，每次写入仍需本人确认。" if write else "默认只读模式。")
     apply_environment(previous)
     # Keep the configured profile pinned on upgrades, unless explicitly overridden.
 
@@ -175,7 +192,7 @@ def install(write):
         root = tkinter.Tk()
         root.withdraw()
         root.destroy()
-        if "apply_batch" not in [x.name for x in tools]:
+        if not {"apply_batch", "apply_notebook_changes"} <= {x.name for x in tools}:
             raise RuntimeError("写入工具未注册")
     status = asyncio.run(server.health_check())
     print("Tools:", len(tools), status)
@@ -338,7 +355,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="安装和检查 Joplin MCP。默认只读。")
     parser.add_argument(
         "command",
-        choices=("readonly", "write", "diagnose", "index", "check-update", "rollback"),
+        choices=("readonly", "write", "upgrade", "diagnose", "index", "check-update", "rollback"),
         nargs="?",
         default="readonly",
     )
@@ -347,6 +364,8 @@ def main(argv=None):
         updates.check()
     elif name == "rollback":
         rollback()
+    elif name == "upgrade":
+        install(None)
     elif name == "diagnose":
         diagnose()
     elif name == "index":

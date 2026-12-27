@@ -20,7 +20,7 @@ py -3 -m venv .venv
 if errorlevel 1 goto fail
 :ready
 if /I "%~1"=="--install" (
-  set "n=2"
+  set "n=upgrade"
   goto setup
 )
 if exist ".venv\Lib\site-packages\httpx" "%P%" updates.py
@@ -45,6 +45,8 @@ if not "%n%"=="1" if not "%n%"=="2" exit /b 1
 if errorlevel 1 goto fail
 if "%n%"=="1" (
   "%P%" manage.py write
+) else if "%n%"=="upgrade" (
+  "%P%" manage.py upgrade
 ) else (
   "%P%" manage.py readonly
 )

@@ -253,9 +253,15 @@ class Stdio(unittest.TestCase):
                 async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
                     await session.initialize()
                     names = {t.name for t in (await session.list_tools()).tools}
-                    count = 32 if write else 28
+                    count = 36 if write else 31
                     self.assertEqual(len(names), count)
-                    for name in ("apply_note", "apply_batch", "add_tag", "create_notebook"):
+                    for name in (
+                        "apply_note",
+                        "apply_batch",
+                        "add_tag",
+                        "create_notebook",
+                        "apply_notebook_changes",
+                    ):
                         self.assertEqual(name in names, write)
                     out = await session.call_tool("health_check", {})
                     self.assertFalse(out.isError)
@@ -271,6 +277,52 @@ class Stdio(unittest.TestCase):
         for write in (True, False):
             with self.subTest(write=write):
                 asyncio.run(check(write))
+
+    def test_directory_previews_and_rollback_via_stdio(self):
+        async def roundtrip(write):
+            with tempfile.TemporaryDirectory() as temp:
+                env = {cfg.PORT_KEY: "41191", "JOPLIN_DATA_DIR": temp}
+                params = StdioServerParameters(
+                    command=sys.executable,
+                    args=["-m", "tests.stdio_fixture", "--write" if write else "--read-only"],
+                    cwd=str(ROOT),
+                    env=env,
+                )
+                async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
+                    await session.initialize()
+
+                    async def call(name, **kwargs):
+                        result = await session.call_tool(name, kwargs)
+                        self.assertFalse(result.isError, result.content)
+                        self.assertNotIn("synthetic-key", str(result))
+                        return result.structuredContent
+
+                    p = await call(
+                        "preview_notebook_changes",
+                        changes=[dict(notebook_id=A, title="项目", parent_id=B)],
+                    )
+                    self.assertEqual(p["changes"][0]["after"], "工作 / 项目")
+                    self.assertEqual(p["write_enabled"], write)
+                    if not write:
+                        self.assertFalse(any(Path(temp).rglob("*.json")))
+                        return
+                    out = await call("apply_notebook_changes", plan_id=p["plan_id"])
+                    self.assertTrue(out["saved"])
+                    history = await call("list_notebook_backups")
+                    self.assertEqual(history["result"][0]["backup_id"], out["backup_id"])
+                    undo = await call("preview_notebook_rollback", backup_id=out["backup_id"])
+                    self.assertEqual(undo["changes"][0]["after"], "收件箱")
+                    self.assertTrue(
+                        (await call("apply_notebook_changes", plan_id=undo["plan_id"]))["saved"]
+                    )
+                    after = await call("list_notebooks")
+                    self.assertTrue(
+                        any(x["path"] == "收件箱" and x["id"] == A for x in after["result"])
+                    )
+
+        for write in (False, True):
+            with self.subTest(write=write):
+                asyncio.run(roundtrip(write))
 
     def test_invalid_server_arg(self):
         proc = subprocess.run(

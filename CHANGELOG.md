@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+
+- Rename and reparent existing notebooks in one preview, including moves to the root and batches of up to 50 notebooks. Review descendant paths and any temporary names before confirming.
+- Validate access, parent cycles, sibling names and changes during review. Write only changed folder fields and verify every step.
+- Keep local batch journals across restarts. Review and undo verified changes through a new, confirmed preview. Unrelated notebook edits are preserved.
+- Add four MCP tools for preview, submission, history and rollback. The server registers 31 tools in read-only mode and 36 with writes enabled.
+- Preserve explicitly enabled writes on upgrades. Fresh installations remain read-only by default.
+
 ## 1.2.0
 
 - Reuse a single notebook listing per scan across batches. Continue after a bad note and retry it on the next scan.

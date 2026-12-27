@@ -21,6 +21,7 @@ import httpx
 
 import joplin_core as j
 import knowledge as k
+import notebook_changes  # noqa: F401  Registers notebook tools after selecting the access mode.
 from joplin_core import mcp, ro, valid
 
 if __name__ == "__main__":
