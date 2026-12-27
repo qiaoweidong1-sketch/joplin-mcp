@@ -97,31 +97,46 @@ def paged(path, page, fields, limit=20, **args):
     }
 
 
-@mcp.tool(annotations=ro)
-def list_notebooks() -> list[dict]:
-    """返回全部笔记本的 id、title、parent_id 和完整 path，按路径排序。"""
+def folder_tree(extra_fields=()):
+    """Return raw parent links before policy projection, from pages or a nested tree."""
     nodes = {}
+    fields = ",".join(("id", "title", "parent_id", *extra_fields))
 
     def collect(rows, parent=""):
         for item in rows:
-            ident = item["id"]
-            nodes[ident] = {
+            ident = valid(item["id"])
+            pid = item.get("parent_id") or parent
+            row = {
                 "id": ident,
                 "title": item["title"],
-                "parent_id": item.get("parent_id") or parent,
+                "parent_id": valid(pid) if pid else "",
+                **{key: item.get(key) for key in extra_fields},
             }
+            if (parent and pid != parent) or (ident in nodes and row != nodes[ident]):
+                raise ValueError("笔记本目录不一致，请等待同步后重试")
+            nodes[ident] = row
             collect(item.get("children") or [], ident)
 
     page = 1
     while True:
-        data = api("/folders", page=page, limit=100, fields="id,title,parent_id")
+        data = api("/folders", page=page, limit=100, fields=fields, order_by="id", order_dir="ASC")
         if isinstance(data, list):
             collect(data)
             break
+        previous = len(nodes)
         collect(data["items"])
         if not data.get("has_more"):
             break
+        if len(nodes) == previous:
+            raise ValueError("未取得完整目录，请等待同步后重试")
         page += 1
+    return nodes
+
+
+@mcp.tool(annotations=ro)
+def list_notebooks() -> list[dict]:
+    """返回全部可见笔记本的 id、title、parent_id、updated_time 和完整 path，按路径排序。"""
+    nodes = folder_tree(("updated_time",))
     nodes = POLICY.visible(nodes)
     for row in nodes.values():
         seen, parts, cur = set(), [], row["id"]
@@ -657,6 +672,12 @@ def confirm(header, diff):
 
     tk.Button(window, text="取消", command=window.destroy).pack(side="left")
     tk.Button(window, text="确认本次写入", command=accept).pack(side="right")
+    window.bind("<Escape>", lambda event: window.destroy())
+    window.lift()
+    if os.name == "nt":
+        # Bring the prompt above the client briefly, without stealing key presses.
+        window.attributes("-topmost", True)
+        window.after(1800, lambda: window.attributes("-topmost", False))
     window.after(150000, window.destroy)
     window.mainloop()
     return accepted

@@ -16,7 +16,7 @@ Section
   SetOutPath "$INSTDIR"
   File /r "dist\stage\*.*"
   CreateShortcut "$SMPROGRAMS\Joplin MCP ${VERSION}.lnk" "$INSTDIR\START.cmd"
-  DetailPrint "Configuring Joplin MCP in read-only mode..."
+  DetailPrint "Configuring Joplin MCP (read-only by default, preserving an explicit write mode)..."
   ClearErrors
   ExecWait '"$SYSDIR\cmd.exe" /D /C .\START.cmd --install' $0
   IfErrors failed

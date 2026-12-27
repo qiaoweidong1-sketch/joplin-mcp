@@ -11,6 +11,7 @@
 config.toml*
 manual-config*.toml
 backups/
+notebook_backups/
 exports/
 JoplinMCP5/
 *.sqlite*

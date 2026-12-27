@@ -2,15 +2,17 @@
 
 [English](README.en.md) · [下载 Windows 安装包](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) · [其他客户端](CLIENTS.md) · [更新记录](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md)
 
-在 Windows 上把 Joplin 桌面版接入 Codex，用自然语言搜索笔记、查看附件、整理目录。涉及正文的修改先生成差异预览，最终由你在电脑上确认。
+在 Windows 上把 Joplin 桌面版接入 Codex，用自然语言搜索笔记、查看附件、整理目录。笔记编辑和笔记本重组先生成差异预览，最终由你在电脑上确认。
 
-**v1.2.0** · Python 3.10+ · 本地 STDIO · 28 个基础工具 · 4 个可选写入工具
+**v1.3.0** · Python 3.10+ · 本地 STDIO · 31 个基础工具 · 5 个可选写入工具
 
 这是独立开发的 MCP 服务。Codex 通过标准输入输出启动 Python，Python 通过本机 Web Clipper 数据接口访问 Joplin。OneDrive 同步仍由 Joplin 负责。服务无需 OneDrive 密码，也不开放公网端口。
 
 ## Windows 快速开始
 
-已有 Python 和 Joplin 时，可以从 [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) 下载 `Joplin-MCP-1.2.0-Setup.exe`。请先完成下面第 1、2 步，运行安装器后按提示在本机输入令牌，再执行第 5 步。安装器未使用代码签名证书，建议先比对同一版本的 `SHA256SUMS.txt`。它将文件安装到 `%LOCALAPPDATA%\JoplinMCP\versions\1.2.0`，创建开始菜单入口，默认采用只读模式。首次安装需要联网下载 Python 依赖。
+已有 Python 和 Joplin 时，可以从 [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) 下载 `Joplin-MCP-1.3.0-Setup.exe`。请先完成下面第 1、2 步，运行安装器后按提示在本机输入令牌，再执行第 5 步。安装器未使用代码签名证书，建议先比对同一版本的 `SHA256SUMS.txt`。它将文件安装到 `%LOCALAPPDATA%\JoplinMCP\versions\1.3.0`，创建开始菜单入口，首次安装默认只读。需要联网安装 Python 依赖。
+
+**从 1.2.0 升级**　保持 Joplin 开启。运行新版安装器，或把新版 ZIP 解压到独立的固定目录再双击 `UPGRADE.cmd`。两种方式均会备份变更前的配置，沿用已有的显式 `--write` 模式和确认窗口。未识别到启用写入的配置时使用只读模式。保留旧目录，重启客户端后通过 `health_check` 核对版本。
 
 也可解压源码包，按以下步骤手动安装。
 
@@ -27,7 +29,7 @@
 | `connection` | `ok` | `ok` |
 | `write` | `false` | `true` |
 | `write_source` | `argument` | `argument` |
-| `tool_count` | 28 | 32 |
+| `tool_count` | 31 | 36 |
 
 只读模式禁止更改 Joplin 中的笔记、标签和目录。索引、导出、生成预览等操作仍可在本机创建文件或临时数据。使用云端模型时，返回的笔记和附件可能进入模型上下文，请先阅读[数据与写入边界](SECURITY.md)。
 
@@ -41,7 +43,30 @@
 | 整理 | 将“收件箱”里含“机票”的笔记归到“旅行”，有冲突的先单列。先展示计划。 |
 | 保存对话 | 把这次对话整理成问题、原因、解决步骤、验证结果。查找同名笔记并预览追加内容。 |
 
-### 写入和恢复
+### 整理笔记本与回滚
+
+先在 Joplin 导出 JEX 并等同步完成。可以对助手说：
+
+> 把“收件箱”改名为“待整理”，把“芯片”移到“工作”下面。先展示原路径、新路径和受影响的子目录，暂不执行。
+
+1. 用 `list_notebooks` 确认笔记本 ID。调用 `preview_notebook_changes` 时，每个 ID 只写一次，可同时改名和移动。每批 1~50 个已有笔记本。`title` 省略表示保留名称，`parent_id` 省略表示位置不变，传空字符串表示移到顶层。可附带 `expected_updated_time` 校验原版本。示例中的 ID 需换成实际值。
+
+```json
+{
+  "changes": [
+    {"notebook_id": "11111111111111111111111111111111", "title": "待整理"},
+    {"notebook_id": "22222222222222222222222222222222", "parent_id": "33333333333333333333333333333333"}
+  ]
+}
+```
+
+2. 对照 `changes`、`descendants` 和 `steps` 审核。聊天中最多列出 50 个间接受影响的子目录，窗口中显示完整列表。同级名称互换可能需要临时改名，所有步骤都会展示。预览只在当前服务进程存留 30 分钟，最多 60 份。
+3. 同意后调用 `apply_notebook_changes(plan_id)`，在本机核对后确认一次。取消或 150 秒超时不会写入。成功后记下 `backup_id`。操作只修改笔记本名称或父级，不改写笔记正文。
+4. 要撤销时，用 `list_notebook_backups` 找到批次，调用 `preview_notebook_rollback(backup_id)`，再用新的 `plan_id` 调用同一个提交工具并确认。重启后仍可找回记录。回滚本身也会生成一条记录。
+
+**如果中途失败**，先看 `completed`、`check_manually` 和 `not_attempted`，它们按写入步骤报告笔记本 ID，临时改名可能导致同一 ID 出现两次。核对实际目录后再预览回滚。目录变动、未核实的写入或权限变化可能阻止回滚。不要盲目重试。目录快照只恢复已有笔记本的名称和父级，不能恢复删除的内容。菜单 7 仅切换软件版本。
+
+### 编辑和恢复单篇笔记
 
 首次写入前，建议先用 Joplin 导出一份完整的 JEX 备份。开启写入后，可以在专用测试笔记本试一次新建、追加和恢复。
 
@@ -93,7 +118,7 @@ JOPLIN_DENY_NOTEBOOKS = "33333333333333333333333333333333"
 
 | 菜单 | 对应命令（先激活虚拟环境） | 用途 |
 | --- | --- | --- |
-| 1 | `python manage.py write` | 启用 4 个写入工具，并验证确认窗口能否启动 |
+| 1 | `python manage.py write` | 启用 5 个写入工具，并验证确认窗口能否启动 |
 | 2 | `python manage.py readonly` | 切换只读，也是无参数安装的默认值 |
 | 3 | `python manage.py diagnose` | 核对当前项目与 Codex 配置的路径、权限、端口和可选组件 |
 | 4 | `python manage.py index` | 批量索引及定时刷新 |
@@ -105,7 +130,7 @@ JOPLIN_DENY_NOTEBOOKS = "33333333333333333333333333333333"
 
 安装器只更新 `%CODEX_HOME%\config.toml` 中的 `[mcp_servers.joplin]` 及其子项。未指定 CODEX_HOME 时使用 `%USERPROFILE%\.codex\config.toml`。配置变更前会备份已有文件，并生成不含令牌的 `manual-config.toml` 便于核对。保留工具禁用清单、已有自定义数据目录、笔记本权限规则及超时等设置。移动项目后请重新安装。
 
-- **仍只有 28 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.2.0`。
+- **仍只有 31 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.3.0`。
 - **clipper_unavailable**　确认 Joplin 已启动。初次安装时会在本机 41184 至 41194 端口探测服务。升级时优先保留原有端口。如果有多个实例或端口特殊，在 CMD 执行 `set JOPLIN_PORT=41187`（换成实际端口），接着在同一窗口执行 `START.cmd`。运行时只用安装选定的端口。
 - **credential_or_api_error**　确认当前 Joplin 配置和令牌匹配。换令牌可在项目目录运行 `.venv\Scripts\python.exe -m keyring set joplin_mcp token`，然后重新安装。令牌不要发进聊天、工单或 Git。
 - **写入弹窗无法打开**　确认使用当前 Windows 用户的交互式桌面和含 tkinter 的 Python。写入失败时先核对 Joplin 实际结果。
@@ -118,7 +143,8 @@ JOPLIN_DENY_NOTEBOOKS = "33333333333333333333333333333333"
 | 附件和链接 | `list_resources`、`read_image`、`read_document`、`pdf_page_image`、`list_links`、`export_resource`、`get_video_info`、`get_video_frame`、`extract_frames` |
 | 索引和检索 | `sync_index`、`index_status`、`build_vectors`、`semantic_search`、`related_notes` |
 | 整理和预览 | `audit_notebook`、`plan_organization`、`preview_links`、`preview_chat_summary`、`preview_note`、`list_backups`、`preview_restore` |
-| 开启写入后增加 | `apply_note`、`apply_batch`、`create_notebook`、`add_tag` |
+| 笔记本重组与回滚 | `preview_notebook_changes`、`list_notebook_backups`、`preview_notebook_rollback` |
+| 开启写入后增加 | `apply_note`、`apply_batch`、`create_notebook`、`add_tag`、`apply_notebook_changes` |
 
 ## 开发和验证
 
@@ -135,9 +161,10 @@ python selftest.py
 
 | 文件 | 职责 |
 | --- | --- |
-| `START.cmd`、`manage.py` | Windows 安装、配置、诊断和定时索引 |
+| `START.cmd`、`UPGRADE.cmd`、`manage.py` | Windows 安装、配置、诊断和定时索引 |
 | `server.py`、`runtime_config.py` | STDIO 入口、健康检查、文档、标签、配置和服务探测 |
 | `joplin_core.py` | Joplin API、附件、差异预览、本地确认与快照 |
+| `notebook_changes.py` | 目录变更规划、冲突检测、分步核验和回滚 |
 | `access.py`、`matching.py` | 目录范围、完整标识符与正则匹配 |
 | `updates.py`、`installer.nsi`、`build_release.py` | 版本检查、Windows 安装器与打包 |
 | `knowledge.py` | SQLite 增量索引、OCR、向量检索、关联与分类 |

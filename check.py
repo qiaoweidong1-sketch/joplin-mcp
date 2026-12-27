@@ -81,9 +81,19 @@ async def test(clip):
         tools = (await c.list_tools()).tools
         print("Tools:", len(tools))
         write = env["JOPLIN_ENABLE_WRITE"] == "1"
-        if len(tools) != (32 if write else 28) or any(
-            (name in {t.name for t in tools}) != write
-            for name in ("apply_note", "apply_batch", "create_notebook", "add_tag")
+        names = {t.name for t in tools}
+        always = {"preview_notebook_changes", "list_notebook_backups", "preview_notebook_rollback"}
+        writes = {
+            "apply_note",
+            "apply_batch",
+            "create_notebook",
+            "add_tag",
+            "apply_notebook_changes",
+        }
+        if (
+            len(names) != (36 if write else 31)
+            or not always <= names
+            or any((name in names) != write for name in writes)
         ):
             raise RuntimeError("工具数量或写入权限与配置不符")
         if (await c.call_tool("list_notebooks", {})).isError:

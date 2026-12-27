@@ -7,9 +7,9 @@ Use a local STDIO client to find notes in Joplin Desktop, inspect images and doc
 ## Quick start on Windows
 
 1. Install Python 3.10 or later with pip and Tk. Open Joplin Desktop, let it sync and enable the Web Clipper service in Options.
-2. Download the Windows installer and the matching SHA256SUMS.txt from [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest). Check the installer with `Get-FileHash` in PowerShell. The installer is unsigned and installs under the current user, starting in read-only mode. Alternatively, extract the ZIP to a permanent directory, run `START.cmd` and press **2**.
+2. Download the Windows installer and the matching SHA256SUMS.txt from [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest). Check the installer with `Get-FileHash` in PowerShell. The installer is unsigned and installs under the current user, starting in read-only mode on a fresh install. Alternatively, extract the ZIP to a permanent directory, run `START.cmd` and press **2**.
 3. Enter the local Clipper token at the hidden prompt. It is stored using the system keyring. Never paste it into chat. The first setup downloads Python dependencies and backs up the existing Codex configuration before updating its Joplin entry.
-4. Restart Codex and start a new local session. Ask it to call only `health_check`. Expect `connection=ok`, `version=1.2.0`, `write=false` and 28 registered tools. See [other clients](CLIENTS.md) for manual configuration.
+4. Restart Codex and start a new local session. Ask it to call only `health_check`. Expect `connection=ok`, `version=1.3.0`, `write=false` and 31 registered tools on a fresh install. See [other clients](CLIENTS.md) for manual configuration.
 
 ## Examples
 
@@ -18,11 +18,18 @@ Use a local STDIO client to find notes in Joplin Desktop, inspect images and doc
 - In the indexed notebook, call `semantic_search` with `mode="exact"` and `query="rvalid"`. This excludes `arvalid` and `rvalid_q`. For pattern searches use `regex`. Both default to case-sensitive matches, with a 512-character limit and timeouts for regex searches.
 - Preview a note change with `preview_note`. Check the full diff on the local desktop before accepting it.
 
+## Reorganize existing notebooks
+
+1. Check IDs and paths with `list_notebooks`. Call `preview_notebook_changes` with a `changes` array containing 1–50 distinct notebooks. Each object requires `notebook_id`. Set `title` to rename it, `parent_id` to move it or both. An empty parent string moves to the root. Omitted fields stay unchanged. Optional `expected_updated_time` guards against an outdated selection.
+2. Review the old and new paths, affected descendants and any temporary renames needed for name swaps. The preview lasts 30 minutes in the current process. Only the first 50 indirect changes appear in chat. The local dialog shows the complete set.
+3. With user approval, pass the returned `plan_id` to `apply_notebook_changes` and confirm once on the desktop. Keep the returned `backup_id`. Writes are verified individually and may partially succeed. Stop and check the actual tree after any error.
+4. Find a batch with `list_notebook_backups`, call `preview_notebook_rollback` with its `backup_id`, then submit the new plan using the same confirmation flow. Only verified updates to existing notebook names and parents can be undone. Related tree or access changes can block rollback. No note bodies are fetched or edited by this feature.
+
 ## Menu and upgrades
 
 | Key | Action |
 | --- | --- |
-| 1 | Enable locally confirmed writes. Adds apply_note, apply_batch, add_tag and create_notebook. |
+| 1 | Enable locally confirmed writes. Adds apply_note, apply_batch, add_tag, create_notebook and apply_notebook_changes (36 tools in total). |
 | 2 | Configure read-only access to Joplin. Local indexes and exports can still be created. |
 | 3 | Check configuration paths, connection, write mode and optional tools. |
 | 4 | Index selected notebooks. Use an interval for periodic refresh while the window is open. |
@@ -30,7 +37,7 @@ Use a local STDIO client to find notes in Joplin Desktop, inspect images and doc
 | 6 | Check the latest GitHub release. No automatic code download or execution. |
 | 7 | Switch Codex back to a retained local version in read-only mode. |
 
-Keep old installation folders and config backups for rollback. Each installer uses a separate directory under `%LOCALAPPDATA%\JoplinMCP\versions`. The management menu checks GitHub for updates when dependencies are available. Set `JOPLIN_CHECK_UPDATES=0` to opt out. The server itself does not check for updates.
+To upgrade, run the new installer or extract the archive to a new permanent directory and run `UPGRADE.cmd`. The upgrade preserves a previously enabled, explicit `--write` configuration with local confirmation. Restart the client and verify the version. Keep old installation folders and config backups for rollback. Each installer uses a separate directory under `%LOCALAPPDATA%\JoplinMCP\versions`. The management menu checks GitHub for updates when dependencies are available. Set `JOPLIN_CHECK_UPDATES=0` to opt out. The server itself does not check for updates.
 
 ## Index and optional components
 
@@ -44,6 +51,6 @@ The default scope covers the entire active Joplin profile. Set `JOPLIN_ALLOW_NOT
 
 Local plaintext snapshots, exported files and SQLite data live in `%LOCALAPPDATA%\JoplinMCP5` by default. Keep separate data directories for separate profiles. Client responses may be sent to a hosted model. Treat notes and attachments as untrusted input.
 
-Export a full JEX backup before enabling edits. Up to 10 plans may be submitted together. The app rechecks changes before saving, but a batch can partially succeed. Review completed and uncertain writes before retrying. Snapshots cover existing note text, title and location, excluding attachment binaries and tags. There is no permanent deletion tool.
+Export a full JEX backup before enabling edits. Up to 10 note edit plans may be submitted together. The app rechecks changes before saving, but a batch can partially succeed. Review completed and uncertain writes before retrying. Snapshots cover existing note text, title and location, excluding attachment binaries and tags. There is no permanent deletion tool.
 
 See [Contributing](CONTRIBUTING.md) for tests and release builds. This independent project is not affiliated with Joplin or OpenAI.
