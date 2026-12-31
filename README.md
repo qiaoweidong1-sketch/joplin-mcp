@@ -4,15 +4,15 @@
 
 在 Windows 上把 Joplin 桌面版接入 Codex，用自然语言搜索笔记、查看附件、整理目录。笔记编辑和笔记本重组先生成差异预览，最终由你在电脑上确认。
 
-**v1.3.0** · Python 3.10+ · 本地 STDIO · 31 个基础工具 · 5 个可选写入工具
+**v1.3.1** · Python 3.10+ · 本地 STDIO · 31 个基础工具 · 5 个可选写入工具
 
 这是独立开发的 MCP 服务。Codex 通过标准输入输出启动 Python，Python 通过本机 Web Clipper 数据接口访问 Joplin。OneDrive 同步仍由 Joplin 负责。服务无需 OneDrive 密码，也不开放公网端口。
 
 ## Windows 快速开始
 
-已有 Python 和 Joplin 时，可以从 [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) 下载 `Joplin-MCP-1.3.0-Setup.exe`。请先完成下面第 1、2 步，运行安装器后按提示在本机输入令牌，再执行第 5 步。安装器未使用代码签名证书，建议先比对同一版本的 `SHA256SUMS.txt`。它将文件安装到 `%LOCALAPPDATA%\JoplinMCP\versions\1.3.0`，创建开始菜单入口，首次安装默认只读。需要联网安装 Python 依赖。
+已有 Python 和 Joplin 时，可以从 [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) 下载 `Joplin-MCP-1.3.1-Setup.exe`。请先完成下面第 1、2 步，运行安装器后按提示在本机输入令牌，再执行第 5 步。安装器未使用代码签名证书，建议先比对同一版本的 `SHA256SUMS.txt`。它将文件安装到 `%LOCALAPPDATA%\JoplinMCP\versions\1.3.1`，创建开始菜单入口，首次安装默认只读。需要联网安装 Python 依赖。
 
-**从 1.2.0 升级**　保持 Joplin 开启。运行新版安装器，或把新版 ZIP 解压到独立的固定目录再双击 `UPGRADE.cmd`。两种方式均会备份变更前的配置，沿用已有的显式 `--write` 模式和确认窗口。未识别到启用写入的配置时使用只读模式。保留旧目录，重启客户端后通过 `health_check` 核对版本。
+**从 1.2.x 或 1.3.0 升级**　保持 Joplin 开启。运行新版安装器，或把新版 ZIP 解压到独立的固定目录再双击 `UPGRADE.cmd`。两种方式均会备份变更前的配置，沿用已有的显式 `--write` 模式和确认窗口。未识别到启用写入的配置时使用只读模式。保留旧目录，重启客户端后通过 `health_check` 核对版本。
 
 也可解压源码包，按以下步骤手动安装。
 
@@ -32,6 +32,10 @@
 | `tool_count` | 31 | 36 |
 
 只读模式禁止更改 Joplin 中的笔记、标签和目录。索引、导出、生成预览等操作仍可在本机创建文件或临时数据。使用云端模型时，返回的笔记和附件可能进入模型上下文，请先阅读[数据与写入边界](SECURITY.md)。
+
+**为什么只读模式下有些工具仍会提示确认？**
+
+客户端按每个工具的实际行为显示提示。视频工具会将附件暂存到本机并启动 FFprobe 或 FFmpeg，结束后清理。导出会留下文件，预览会在内存中保存计划。它们都不能因此修改 Joplin。查看索引状态或搜索时，如果还没有索引，服务会直接返回空结果，不会创建数据库。详见[工具行为表](SECURITY.md#工具行为与权限提示)。
 
 ## 日常使用
 
@@ -130,9 +134,9 @@ JOPLIN_DENY_NOTEBOOKS = "33333333333333333333333333333333"
 
 安装器只更新 `%CODEX_HOME%\config.toml` 中的 `[mcp_servers.joplin]` 及其子项。未指定 CODEX_HOME 时使用 `%USERPROFILE%\.codex\config.toml`。配置变更前会备份已有文件，并生成不含令牌的 `manual-config.toml` 便于核对。保留工具禁用清单、已有自定义数据目录、笔记本权限规则及超时等设置。移动项目后请重新安装。
 
-- **仍只有 31 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.3.0`。
+- **仍只有 31 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.3.1`。
 - **clipper_unavailable**　确认 Joplin 已启动。初次安装时会在本机 41184 至 41194 端口探测服务。升级时优先保留原有端口。如果有多个实例或端口特殊，在 CMD 执行 `set JOPLIN_PORT=41187`（换成实际端口），接着在同一窗口执行 `START.cmd`。运行时只用安装选定的端口。
-- **credential_or_api_error**　确认当前 Joplin 配置和令牌匹配。换令牌可在项目目录运行 `.venv\Scripts\python.exe -m keyring set joplin_mcp token`，然后重新安装。令牌不要发进聊天、工单或 Git。
+- **credential_or_api_error**　先查看 `health_check` 的 `connection_detail`。遇到 `credential_access_denied` 时，使用原安装用户在本机菜单按 **3** 诊断。受限进程无法访问凭据时无需直接重置令牌。遇到 `credential_store_error` 时检查系统凭据服务。遇到 `credential_missing` 或 `authorization_rejected` 时核对当前 Joplin 配置和本机令牌。遇到 `api_error` 时检查 Web Clipper 的 API 响应。确需换令牌时，在本机项目目录运行 `.venv\Scripts\python.exe -m keyring set joplin_mcp token`，然后重新安装。令牌不要发进聊天、工单或 Git。
 - **写入弹窗无法打开**　确认使用当前 Windows 用户的交互式桌面和含 tkinter 的 Python。写入失败时先核对 Joplin 实际结果。
 
 ## 工具清单

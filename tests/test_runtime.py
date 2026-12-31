@@ -1,11 +1,13 @@
 """Exercise the real stdio handshake with synthetic local services."""
 
+import ast
 import asyncio
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,6 +22,107 @@ import runtime_config as cfg
 
 ROOT = Path(__file__).resolve().parents[1]
 A, B, F = [x * 32 for x in "abf"]
+
+# Independent of the decorators. A newly exposed tool needs a behavior review.
+HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+QUERIES = set(
+    """
+    health_check list_notebooks list_notes search_notes read_note list_resources read_image
+    list_tags list_links audit_notebook list_backups list_notebook_backups note_tags read_document
+    pdf_page_image index_status semantic_search related_notes plan_organization
+""".split()
+)
+MEDIA = {"get_video_info", "get_video_frame", "extract_frames"}
+PLANS = {
+    "preview_note",
+    "preview_restore",
+    "preview_links",
+    "preview_chat_summary",
+    "preview_notebook_changes",
+    "preview_notebook_rollback",
+}
+ADDITIONS = {"create_notebook", "add_tag"}
+EDITS = {"apply_note", "apply_batch", "apply_notebook_changes"}
+EXPECTED = {
+    **dict.fromkeys(QUERIES, (True, False, True, False)),
+    **dict.fromkeys(MEDIA, (False, False, True, False)),
+    **dict.fromkeys(
+        PLANS | ADDITIONS | {"export_resource", "build_vectors"}, (False, False, False, False)
+    ),
+    **dict.fromkeys(EDITS | {"sync_index"}, (False, True, False, False)),
+}
+
+
+class ToolHints(unittest.TestCase):
+    def test_all_source_decorators_include_literal_boolean_hints(self):
+        found = {}
+        for name in ("joplin_core.py", "server.py", "knowledge.py", "notebook_changes.py"):
+            tree = ast.parse((ROOT / name).read_text(encoding="utf8"))
+            for func in ast.walk(tree):
+                if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for deco in func.decorator_list:
+                    if not isinstance(deco, ast.Call) or getattr(deco.func, "attr", "") != "tool":
+                        continue
+                    ann = {kw.arg: kw.value for kw in deco.keywords}.get("annotations")
+                    self.assertIsInstance(ann, ast.Call, func.name)
+                    self.assertEqual(getattr(ann.func, "id", None), "ToolAnnotations")
+                    fields = {kw.arg: kw.value for kw in ann.keywords}
+                    self.assertTrue(set(HINTS) <= fields.keys(), func.name)
+                    for field in HINTS:
+                        self.assertIsInstance(fields[field], ast.Constant, func.name)
+                        self.assertIs(type(fields[field].value), bool, func.name)
+                    self.assertNotIn(func.name, found)
+                    found[func.name] = tuple(fields[field].value for field in HINTS)
+        self.assertEqual(found, EXPECTED)
+
+
+class Diagnostics(unittest.TestCase):
+    def detail(self):
+        import server
+
+        with (
+            patch.object(cfg, "probe_clipper", return_value=True),
+            patch.object(cfg, "ollama_status", return_value={}),
+            patch.object(j, "backup_dirs", return_value=[]),
+        ):
+            result = server.diagnostics()
+        self.assertFalse(result["joplin"])
+        self.assertEqual(result["connection"], "credential_or_api_error")
+        self.assertNotIn("test-private-value", str(result))
+        return result["connection_detail"]
+
+    def test_store_errors_are_sanitized_and_never_sent(self):
+        denied = OSError("test-private-value")
+        denied.winerror = 5
+        for value, expected in (
+            (None, "credential_missing"),
+            (denied, "credential_access_denied"),
+            (PermissionError("test-private-value"), "credential_access_denied"),
+            (RuntimeError("test-private-value"), "credential_store_error"),
+        ):
+            with (
+                self.subTest(reason=expected),
+                patch.object(j, "TOKEN", None),
+                patch("keyring.get_password", return_value=None, side_effect=value),
+                patch.object(j, "stream") as send,
+            ):
+                self.assertEqual(self.detail(), expected)
+                with self.assertRaises(j.CredentialError) as error:
+                    j.token()
+                self.assertNotIn("test-private-value", str(error.exception))
+                send.assert_not_called()
+
+    def test_api_status_is_distinct_from_credential_access(self):
+        for status in (401, 403, 500):
+            with (
+                self.subTest(status=status),
+                patch.object(j, "TOKEN", "test-private-value"),
+                patch.object(j, "stream", return_value=nullcontext(httpx.Response(status))),
+            ):
+                self.assertEqual(
+                    self.detail(), "api_error" if status == 500 else "authorization_rejected"
+                )
 
 
 class Setup(unittest.TestCase):
@@ -252,9 +355,20 @@ class Stdio(unittest.TestCase):
                 )
                 async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
                     await session.initialize()
-                    names = {t.name for t in (await session.list_tools()).tools}
+                    tools = (await session.list_tools()).tools
+                    names = {t.name for t in tools}
                     count = 36 if write else 31
                     self.assertEqual(len(names), count)
+                    self.assertEqual(
+                        names, set(EXPECTED) if write else set(EXPECTED) - (ADDITIONS | EDITS)
+                    )
+                    for tool in tools:
+                        self.assertIsNotNone(tool.annotations, tool.name)
+                        values = tool.annotations.model_dump(exclude_none=True)
+                        self.assertTrue(all(type(values.get(h)) is bool for h in HINTS), tool.name)
+                        self.assertEqual(
+                            tuple(values[h] for h in HINTS), EXPECTED[tool.name], tool.name
+                        )
                     for name in (
                         "apply_note",
                         "apply_batch",
@@ -271,6 +385,7 @@ class Stdio(unittest.TestCase):
                     self.assertEqual(info["port"], 41191)
                     self.assertEqual(info["tool_count"], count)
                     self.assertEqual(info["connection"], "ok")
+                    self.assertIsNone(info["connection_detail"])
                     self.assertNotIn("synthetic-key", str(out))
                     self.assertFalse((await session.call_tool("list_notebooks", {})).isError)
 

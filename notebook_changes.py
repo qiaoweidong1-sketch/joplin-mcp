@@ -13,9 +13,11 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
 import joplin_core as j
+from joplin_core import mcp
 
 MAX_CHANGES = 50
 TTL = 1800
@@ -263,7 +265,11 @@ def _preview(nodes, changes, rollback_of=None):
     )
 
 
-@j.mcp.tool(annotations=j.ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
+)
 def preview_notebook_changes(changes: list[NotebookChange]) -> dict[str, object]:
     """只预览笔记本重命名、移动或批量重组。每批 1~50 项，每个 notebook_id 只能出现一次。
     title 为新名，parent_id 为目标父级 ID，空串移到根，省略保留。返回新旧路径及执行顺序。
@@ -330,7 +336,11 @@ def _load(backup_id, visible):
         raise ValueError("目录备份不可用，或已不在当前权限范围内") from None
 
 
-@j.mcp.tool(annotations=j.ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def list_notebook_backups(limit: int = 20, offset: int = 0) -> list[dict[str, object]]:
     """列出当前范围的本机笔记本重组记录，新到旧。completed_steps 含临时改名。回滚前必须重新预览。"""
     if not 1 <= limit <= 100 or offset < 0:
@@ -356,7 +366,11 @@ def list_notebook_backups(limit: int = 20, offset: int = 0) -> list[dict[str, ob
     return sorted(rows, key=lambda x: x["created"], reverse=True)[offset : offset + limit]
 
 
-@j.mcp.tool(annotations=j.ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
+)
 def preview_notebook_rollback(backup_id: str) -> dict[str, object]:
     """预览撤销一次笔记本重组，核对目录状态和权限。不会写入。用 apply_notebook_changes 提交新 plan_id。"""
     nodes = _tree()
@@ -491,7 +505,11 @@ def submit(plan_id):
 
 if j.WRITE:
 
-    @j.mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
+        )
+    )
     def apply_notebook_changes(plan_id: str) -> dict[str, object]:
         """提交一次目录重组或回滚的预览 ID。本人本机确认后才写入，逐步记录并读回，部分失败时切勿重试。"""
         return submit(plan_id)
