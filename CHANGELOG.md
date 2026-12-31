@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1
+
+- Declare four explicit MCP hints on all 36 tools. Video tools now disclose temporary files and local FFmpeg or FFprobe execution. Previews, exports and index maintenance describe their local effects.
+- Keep queries from creating or migrating the index. Preserve scoped reads of older indexes and avoid overwriting embeddings filled by another process.
+- Add `connection_detail` to distinguish missing credentials, denied keyring access, keyring failures, authorization rejection and API errors. Existing connection status values are unchanged.
+- Test source declarations and actual STDIO tool lists in both modes, including cleanup after failed video analysis. No new dependencies, tool names or write permissions.
+
 ## 1.3.0
 
 - Rename and reparent existing notebooks in one preview, including moves to the root and batches of up to 50 notebooks. Review descendant paths and any temporary names before confirming.

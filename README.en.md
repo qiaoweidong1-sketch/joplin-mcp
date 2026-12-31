@@ -9,7 +9,13 @@ Use a local STDIO client to find notes in Joplin Desktop, inspect images and doc
 1. Install Python 3.10 or later with pip and Tk. Open Joplin Desktop, let it sync and enable the Web Clipper service in Options.
 2. Download the Windows installer and the matching SHA256SUMS.txt from [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest). Check the installer with `Get-FileHash` in PowerShell. The installer is unsigned and installs under the current user, starting in read-only mode on a fresh install. Alternatively, extract the ZIP to a permanent directory, run `START.cmd` and press **2**.
 3. Enter the local Clipper token at the hidden prompt. It is stored using the system keyring. Never paste it into chat. The first setup downloads Python dependencies and backs up the existing Codex configuration before updating its Joplin entry.
-4. Restart Codex and start a new local session. Ask it to call only `health_check`. Expect `connection=ok`, `version=1.3.0`, `write=false` and 31 registered tools on a fresh install. See [other clients](CLIENTS.md) for manual configuration.
+4. Restart Codex and start a new local session. Ask it to call only `health_check`. Expect `connection=ok`, `version=1.3.1`, `write=false` and 31 registered tools on a fresh install. See [other clients](CLIENTS.md) for manual configuration.
+
+If `connection=credential_or_api_error`, check `connection_detail`. For `credential_access_denied`, run menu 3 as the installing Windows user before changing any token. Check the OS keyring for `credential_store_error`, the local profile and token for `credential_missing` or `authorization_rejected`, and the Clipper API for `api_error`. Diagnostics never perform a test write.
+
+## Tool permissions
+
+The server publishes all four MCP hints for every tool. A client may prompt about local effects even in Joplin read-only mode. Video analysis stages the attachment in a temporary directory and runs FFprobe or FFmpeg locally, then cleans up. Previews create short-lived plans in memory. Exports persist a file. Index refresh can remove stale cache entries, and vector batches fill missing embeddings. Status and search open an existing index read-only and leave no database behind on first use. The five Joplin write tools still require explicit write mode and desktop confirmation.
 
 ## Examples
 

@@ -18,11 +18,12 @@ if __name__ == "__main__":
     os.environ[cfg.WRITE_FLAG] = str(int(enabled))
 
 import httpx
+from mcp.types import ToolAnnotations
 
 import joplin_core as j
 import knowledge as k
 import notebook_changes  # noqa: F401  Registers notebook tools after selecting the access mode.
-from joplin_core import mcp, ro, valid
+from joplin_core import mcp, valid
 
 if __name__ == "__main__":
     j.WRITE_SOURCE = source
@@ -38,12 +39,18 @@ def diagnostics():
             features[name] = False
     reachable = cfg.probe_clipper(j.PORT)
     status = "clipper_unavailable"
+    detail = None
     if reachable:
+        status = "credential_or_api_error"
         try:
             j.paged("/folders", 1, "id", limit=1)
             status = "ok"
+        except j.CredentialError as error:
+            detail = error.code
+        except j.AuthorizationError:
+            detail = "authorization_rejected"
         except Exception:
-            status = "credential_or_api_error"
+            detail = "api_error"
     backups = (
         set()
         if j.POLICY.restricted
@@ -54,6 +61,7 @@ def diagnostics():
         version=cfg.VERSION,
         joplin=status == "ok",
         connection=status,
+        connection_detail=detail,
         port=j.PORT,
         write=j.WRITE,
         write_source=j.WRITE_SOURCE,
@@ -66,15 +74,23 @@ def diagnostics():
     )
 
 
-@mcp.tool(annotations=ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 async def health_check() -> dict[str, object]:
-    """只读检查连接、端口、工具数量、实际写权限及来源、Ollama 模型与附件能力，不返回凭据或笔记。"""
+    """只读检查连接、失败原因、端口、工具数量、写入模式及来源、Ollama 模型与附件能力。不会尝试写入，也不返回凭据或笔记。"""
     result = await asyncio.to_thread(diagnostics)
     result["tool_count"] = len(await mcp.list_tools())
     return result
 
 
-@mcp.tool(annotations=ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def note_tags(note_id: str) -> list[dict]:
     """查看笔记已有标签。"""
     j.require_note(note_id)
@@ -83,7 +99,11 @@ def note_tags(note_id: str) -> list[dict]:
 
 if j.WRITE:
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+        )
+    )
     def create_notebook(title: str, parent_id: str = "") -> dict:
         """本机确认后在已有目录下新建子笔记本。parent_id 留空表示顶级。"""
         title = title.strip()
@@ -102,7 +122,11 @@ if j.WRITE:
         item = j.api("/folders", "POST", data)
         return {"created": item["id"], "path": j.path_for(item["id"])}
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+        )
+    )
     def add_tag(note_id: str, title: str) -> dict:
         """本地审核后将一个标签加到笔记，必要时创建新标签。不会移除原标签。"""
         if j.POLICY.restricted:
@@ -169,7 +193,11 @@ def document(note_id, rid, page):
     return ext, buf
 
 
-@mcp.tool(annotations=ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def read_document(
     note_id: str,
     resource_id: str,
@@ -236,7 +264,11 @@ def read_document(
     )
 
 
-@mcp.tool(annotations=ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def pdf_page_image(
     note_id: str, resource_id: str, document_page: int = 1, page: int = 1
 ) -> j.Image:

@@ -16,9 +16,10 @@ from datetime import date
 from pathlib import Path
 
 import httpx
+from mcp.types import ToolAnnotations
 
 import joplin_core as j
-from joplin_core import mcp, ro, valid
+from joplin_core import mcp, valid
 from matching import pattern_results
 from runtime_config import MODEL, OLLAMA, local_data_dir
 
@@ -28,28 +29,45 @@ LOCAL = OLLAMA + "/api/embed"
 OCR_LANG = os.getenv("JOPLIN_OCR_LANG", "").strip()
 
 
+def _initialize(db):
+    db.execute("pragma foreign_keys=on")
+    db.execute("pragma secure_delete=on")
+    db.execute(
+        "create table if not exists docs(id text primary key, folder text,title text,stamp integer,checked integer)"
+    )
+    db.execute(
+        "create table if not exists parts(doc text references docs(id) on delete cascade,src text,pos integer,txt text,vec blob,primary key(doc,src,pos))"
+    )
+    db.execute("create table if not exists scans(folder text primary key, checked integer)")
+    db.execute("create index if not exists docs_by_folder on docs(folder,id)")
+    db.execute("create table if not exists tracked(folder text primary key)")
+    db.execute("create table if not exists recheck(id text primary key)")
+    db.execute("create table if not exists failures(id text primary key, folder text, error text)")
+
+
 @contextmanager
-def database():
-    DB.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
-    db = sqlite3.connect(DB, timeout=10)
+def database(*, read_only=False):
+    """Only an explicit writer may create a file or migrate the persistent schema."""
+    empty = read_only and (not DB.is_file() or DB.stat().st_size == 0)
+    if not read_only:
+        DB.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+        db = sqlite3.connect(DB, timeout=10)
+    elif not empty:
+        # URI escaping also protects paths with spaces, '#' or '?' in the data directory.
+        db = sqlite3.connect(DB.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
+    else:
+        db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     try:
         with db:
-            db.execute("pragma foreign_keys=on")
-            db.execute("pragma secure_delete=on")
-            db.execute(
-                "create table if not exists docs(id text primary key, folder text,title text,stamp integer,checked integer)"
-            )
-            db.execute(
-                "create table if not exists parts(doc text references docs(id) on delete cascade,src text,pos integer,txt text,vec blob,primary key(doc,src,pos))"
-            )
-            db.execute("create table if not exists scans(folder text primary key, checked integer)")
-            db.execute("create index if not exists docs_by_folder on docs(folder,id)")
-            db.execute("create table if not exists tracked(folder text primary key)")
-            db.execute("create table if not exists recheck(id text primary key)")
-            db.execute(
-                "create table if not exists failures(id text primary key, folder text, error text)"
-            )
+            db.execute("pragma temp_store=memory")
+            if not read_only or empty:
+                _initialize(db)
+            elif not db.execute("pragma main.table_info(failures)").fetchone():
+                # A 1.1.x index has no failure records. Never migrate it on a query.
+                db.execute(
+                    "create temp table failures(id text primary key, folder text, error text)"
+                )
             yield db
     finally:
         db.close()
@@ -137,47 +155,50 @@ def sources(row):
     return data, skipped
 
 
-@contextmanager
-def visible_database(folder=""):
-    """Restrict every cache reader to live allowed documents, including old unscoped caches."""
-    if not j.POLICY.restricted:
-        with database() as db:
-            yield db
-        return
+def _restrict(db, folder):
+    """Filter cached results against the current Joplin scope, including older caches."""
     allowed = j.visible_folders()
     if folder and valid(folder) not in allowed:
         raise ValueError("笔记本不存在或不在允许范围内")
-    with database() as db:
-        present = {
-            r[0]
-            for r in db.execute(
-                "select distinct folder from docs union select folder from scans union select folder from failures"
-            )
-        }
-        targets = present & allowed
-        if folder:
-            targets &= {valid(folder)}
-        # A cached note may have moved across a boundary on another device.
-        db.execute("create temp table live(id text primary key,folder text,stamp integer)")
-        db.execute("create temp table permitted(folder text primary key)")
-        db.executemany("insert into permitted values(?)", [(f,) for f in targets])
-        for fid in targets:
-            listing = rows(
-                "/folders/" + valid(fid) + "/notes", j.META, order_by="id", order_dir="ASC"
-            )
-            db.executemany(
-                "insert or replace into live values(?,?,?)",
-                ((r["id"], fid, r["updated_time"]) for r in listing if r["parent_id"] == fid),
-            )
-        db.execute(
-            "create temp view docs as select d.* from main.docs d join live l using(id,folder,stamp)"
+    present = {
+        r[0]
+        for r in db.execute(
+            "select distinct folder from docs union select folder from scans union select folder from failures"
         )
-        db.execute(
-            "create temp view scans as select s.* from main.scans s join permitted using(folder)"
+    }
+    targets = present & allowed
+    if folder:
+        targets &= {valid(folder)}
+    # A cached note may have moved across a boundary on another device.
+    db.execute("create temp table live(id text primary key,folder text,stamp integer)")
+    db.execute("create temp table permitted(folder text primary key)")
+    db.executemany("insert into permitted values(?)", [(f,) for f in targets])
+    for fid in targets:
+        listing = rows("/folders/" + valid(fid) + "/notes", j.META, order_by="id", order_dir="ASC")
+        db.executemany(
+            "insert or replace into live values(?,?,?)",
+            ((r["id"], fid, r["updated_time"]) for r in listing if r["parent_id"] == fid),
         )
+    db.execute(
+        "create temp view docs as select d.* from main.docs d join live l using(id,folder,stamp)"
+    )
+    db.execute(
+        "create temp view scans as select s.* from main.scans s join permitted using(folder)"
+    )
+    if db.execute("pragma main.table_info(failures)").fetchone():
         db.execute(
             "create temp view failures as select f.* from main.failures f join live l using(id,folder)"
         )
+
+
+@contextmanager
+def visible_database(folder="", *, writable=False):
+    """Read-only by default. Scope tables live only in RAM on this connection."""
+    with database(read_only=not writable) as db:
+        if j.POLICY.restricted:
+            _restrict(db, folder)
+        if not writable:
+            db.execute("pragma query_only=on")
         yield db
 
 
@@ -261,9 +282,13 @@ def begin_scan(folder, refresh_ocr):
     return Scan(todo, len(current), len(removed), time.monotonic() + 600)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False
+    )
+)
 def sync_index(notebook_id: str, batch_size: int = 20, refresh_ocr: bool = False) -> dict:
-    """分批增量扫描直属笔记。remaining 非零时继续，后续批次不要再设 refresh_ocr。失败项下轮自动重试。"""
+    """分批更新本地索引并清除失效缓存，可调用本机 OCR。remaining 非零时继续，后续批次不要再设 refresh_ocr。失败项下轮自动重试。"""
     folder = valid(notebook_id)
     if not 1 <= batch_size <= 100:
         raise ValueError("batch_size 取 1~100")
@@ -333,7 +358,11 @@ def sync_index(notebook_id: str, batch_size: int = 20, refresh_ocr: bool = False
         )
 
 
-@mcp.tool(annotations=ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def index_status() -> dict:
     """本机各目录已缓存笔记数、OCR 分块数、缺失向量数、最后完整扫描时间（Unix 秒）。"""
     with visible_database() as db:
@@ -352,9 +381,13 @@ def index_status() -> dict:
     return dict(folders=result, model=MODEL, tesseract_languages=OCR_LANG)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
+)
 def build_vectors(notebook_id: str, batch_size: int = 16) -> dict:
-    """仅在用户同意后，将已索引目录的缺失分块提交到本机 Ollama bge-m3。按 remaining 重复。"""
+    """用户同意后，将缺少向量的分块发给本机 Ollama bge-m3，向本地索引补写向量。按 remaining 继续。"""
     folder = valid(notebook_id)
     j.require_folder(folder)
     if not 1 <= batch_size <= 64:
@@ -364,18 +397,21 @@ def build_vectors(notebook_id: str, batch_size: int = 16) -> dict:
             "select p.*,d.title from parts p join docs d on d.id=p.doc where d.folder=? and vec is null limit ?",
             (folder, batch_size),
         ).fetchall()
-    vecs = embed([r["title"] + "\n" + r["txt"] for r in items]) if items else []
-    with visible_database(folder) as db:
+    if not items:
+        return dict(processed=0, remaining=0)
+    vecs = embed([r["title"] + "\n" + r["txt"] for r in items])
+    with visible_database(folder, writable=True) as db:
+        processed = 0
         for r, v in zip(items, vecs):
-            db.execute(
-                "update parts set vec=? where doc=? and src=? and pos=? and txt=? and exists(select 1 from docs where id=? and title=?)",
+            processed += db.execute(
+                "update parts set vec=? where vec is null and doc=? and src=? and pos=? and txt=? and exists(select 1 from docs where id=? and title=?)",
                 (v.tobytes(), r["doc"], r["src"], r["pos"], r["txt"], r["doc"], r["title"]),
-            )
+            ).rowcount
         pending = db.execute(
             "select count(*) from parts p join docs d on d.id=p.doc where folder=? and vec is null",
             (folder,),
         ).fetchone()[0]
-    return dict(processed=len(items), remaining=pending)
+    return dict(processed=processed, remaining=pending)
 
 
 def words(text):
@@ -464,7 +500,11 @@ def rank(query, folder="", mode="auto", limit=6, ocr_only=False, exclude="", cas
     )
 
 
-@mcp.tool(annotations=ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def semantic_search(
     query: str,
     notebook_id: str = "",
@@ -477,7 +517,11 @@ def semantic_search(
     return rank(query, notebook_id, mode, limit, ocr_only, case_sensitive=case_sensitive)
 
 
-@mcp.tool(annotations=ro)
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def related_notes(note_id: str, limit: int = 5) -> dict:
     """列出索引中的已有出链、反链和相关笔记候选。候选只作参考。"""
     nid = valid(note_id)
@@ -499,7 +543,11 @@ def related_notes(note_id: str, limit: int = 5) -> dict:
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
+)
 def preview_links(note_id: str, other_id: str) -> list[dict]:
     """预览双向 Markdown 引用，跳过已有方向。两端须各自确认，非原子操作。"""
     a, b = valid(note_id), valid(other_id)
@@ -518,7 +566,11 @@ def preview_links(note_id: str, other_id: str) -> list[dict]:
     return result
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
 def plan_organization(notebook_id: str, rules: dict[str, str], page: int = 1) -> dict:
     """按关键词→已有目标笔记本 ID 映射，对索引中每页 10 篇生成分类建议。多个目标冲突时只提示。标题建议取首个 Markdown 标题。"""
     if not rules or page < 1:
@@ -560,7 +612,11 @@ def plan_organization(notebook_id: str, rules: dict[str, str], page: int = 1) ->
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
+)
 def preview_chat_summary(
     title: str, summary: str, notebook_id: str = "", append_to: str = "", source: str = ""
 ) -> dict:
