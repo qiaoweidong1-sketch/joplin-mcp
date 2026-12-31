@@ -1,8 +1,10 @@
 """Regression cases for multi-device use. No requests to users' services."""
 
 import os
+import sqlite3
 import tempfile
 import unittest
+from array import array
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -74,6 +76,50 @@ class ReleaseTests(unittest.TestCase):
                 return doc.copy()
             return {f: doc[f] for f in opts["fields"].split(",")}
         raise AssertionError(path)
+
+    def test_queries_never_create_the_index_directory(self):
+        with patch.object(k, "DB", self.tmp / "尚未创建 #100%" / "index.db"):
+            for scope in ({}, {ALLOW: A}):
+                j.POLICY = Policy.load(scope)
+                self.assertFalse(k.index_status()["folders"])
+                self.assertFalse(k.semantic_search("demo", A, mode="keyword")["items"])
+                self.assertFalse(k.related_notes(N)["backlinks"])
+                self.assertFalse(k.plan_organization(A, {"demo": B})["items"])
+                self.assertFalse(k.DB.parent.exists())
+
+    def test_real_and_legacy_indexes_are_read_only_even_with_scope(self):
+        with patch.object(k, "DB", self.tmp / "笔记 #100%" / "notes.sqlite3"):
+            k.sync_index(A)
+            for legacy in (False, True):
+                if legacy:
+                    with k.database() as db:
+                        db.execute("drop table failures")
+                before = k.DB.read_bytes()
+                for scope in ({}, {ALLOW: A}):
+                    j.POLICY = Policy.load(scope)
+                    self.assertEqual(k.index_status()["folders"][0]["notes"], 1)
+                    self.assertEqual(k.semantic_search("demo", A)["items"][0]["id"], N)
+                    with k.visible_database(A) as db:
+                        self.assertEqual(db.execute("pragma query_only").fetchone()[0], 1)
+                        with self.assertRaises(sqlite3.OperationalError):
+                            db.execute("delete from main.docs")
+                    self.assertEqual(k.DB.read_bytes(), before)
+                self.assertEqual(list(k.DB.parent.iterdir()), [k.DB])
+
+    def test_vector_fill_preserves_a_concurrent_result(self):
+        k.sync_index(A)
+        j.POLICY = Policy.load({ALLOW: A})
+        original = array("f", [1.0, 0.0]).tobytes()
+
+        def another_writer(strings):
+            with k.database() as db:
+                db.execute("update parts set vec=? where doc=?", (original, N))
+            return [array("f", [0.0, 1.0])]
+
+        with patch.object(k, "embed", side_effect=another_writer):
+            self.assertEqual(k.build_vectors(A), dict(processed=0, remaining=0))
+        with k.visible_database(A) as db:
+            self.assertEqual(db.execute("select vec from parts").fetchone()[0], original)
 
     def test_thousand_notes_one_listing_per_page(self):
         self.notes = {f"{i:032x}": row(f"{i:032x}") for i in range(1000)}

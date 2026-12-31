@@ -83,6 +83,45 @@ class ConfigTests(unittest.TestCase):
 
 
 class ResourceTests(unittest.TestCase):
+    def test_video_temp_files_removed_after_success_and_failure(self):
+        data = b"synthetic"
+        item = dict(id=B, title="clip.mp4", mime="video/mp4", size=len(data))
+        paths = []
+
+        def probe(src):
+            path = Path(src[-1])
+            paths.append(path)
+            self.assertEqual(path.read_bytes(), data)
+            return {"duration_seconds": 2.0, "streams": []}
+
+        for function, args in (
+            (j.get_video_info, ()),
+            (j.get_video_frame, (1.0,)),
+            (j.extract_frames, ()),
+        ):
+            with (
+                self.subTest(tool=function.__name__),
+                patch.object(j, "list_resources", return_value={"items": [item]}),
+                patch.object(j, "TOKEN", "synthetic"),
+                patch.object(
+                    j, "stream", return_value=nullcontext(httpx.Response(200, content=data))
+                ),
+                patch.object(j, "probe", side_effect=probe) as inspect,
+                patch.object(j, "frame", return_value=b"synthetic"),
+            ):
+                function(A, B, *args)
+                self.assertFalse(paths[-1].parent.exists())
+
+                def fail(src):
+                    probe(src)
+                    raise RuntimeError("decoder stopped")
+
+                inspect.side_effect = fail
+                with self.assertRaises(RuntimeError):
+                    function(A, B, *args)
+                self.assertFalse(paths[-1].parent.exists())
+        self.assertEqual(len(paths), 6)
+
     def test_incomplete_files_are_rejected_and_partial_export_removed(self):
         prefix = b"\x89PNG\r\n\x1a\n"
         for mime, title, function in (
