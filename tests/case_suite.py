@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp:
         cfg = tomllib.loads(old)
         assert cfg["mcp_servers"]["other"]["command"] == "old"
         assert cfg["mcp_servers"]["joplin"]["env"]["JOPLIN_ENABLE_WRITE"] == str(int(write))
-    assert len(asyncio.run(s.mcp.list_tools())) == 38
+    assert len(asyncio.run(s.mcp.list_tools())) == 39
     print("PASS config and write tools")
 
     def doc(ext, data):

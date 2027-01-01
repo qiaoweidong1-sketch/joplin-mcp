@@ -2,6 +2,10 @@
 
 自动刷新默认关闭。启用后，即使 MCP 只读，也会在本机缓存正文和 OCR 文本。保护数据目录，按配置隔离不同 Joplin 资料库。停用不会擦除已有数据。后台扫描不会提交 Joplin 写入或生成向量。
 
+管理器仅在本机运行。自动扫描和管理器发起的扫描会在数据目录记录 `notes.progress.json`，包含时间、计数、状态与错误类型。`notes.sqlite3.worker` 用于进程间协调。共享数据目录的进程可读取进度汇总。不同资料库请使用不同数据目录。全库成功复核后可能清理已消失目录的缓存。
+
+目录快照和非受限模式的长笔记续读缓存保存在进程内，分别在 90 秒和 60 秒后失效。达到容量限制或进程结束时释放。短期快照不应用作写入依据，提交前必须重新预览。
+
 ## 凭据和网络
 
 - 安装器只向本机回环地址发送探测请求，探测阶段不附加授权令牌。选择端口后，Joplin API 请求使用该端口，禁止自动重定向和系统 HTTP 代理。请在可信电脑上核对 Web Clipper 端口，尤其是机器上有多个配置或多个服务时。
@@ -16,7 +20,7 @@
 
 | 工具 | readOnlyHint | destructiveHint | idempotentHint | 实际影响 |
 | --- | --- | --- | --- | --- |
-| 21 个查询与分析工具，包括 `health_check`、`index_status`、`semantic_search`、`plan_organization` | true | false | true | 不改笔记或索引。无索引时使用空的内存库。语义查询可能访问本机 Ollama。 |
+| 22 个查询与分析工具，包括 `health_check`、`index_status`、`semantic_search`、`plan_organization` | true | false | true | 不改笔记或索引。无索引时使用空的内存库。语义查询可能访问本机 Ollama。 |
 | `get_video_info`、`get_video_frame`、`extract_frames` | false | false | true | 临时写入视频并启动本机 FFprobe 或 FFmpeg。正常结束或报错时清理，重复调用会重新解码。 |
 | 6 个 `preview_*` 工具 | false | false | false | 在进程内生成短期计划，重复调用可能产生新编号，不提交修改。 |
 | `export_resource`、`build_vectors` | false | false | false | 分别导出新文件、补写缺失向量。重复调用可能继续处理下一批。 |

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0
+
+- Introduce a local Tk dashboard (menu 9) with diagnostics, notebook selection, scan control, configurable confirmation timeout and backed-up Codex settings.
+- Add Markdown outlines and revision-checked sections. Reuse bounded in-memory snapshots for cursor pagination and versioned long reads.
+- Reuse matching embeddings, separate manual and background batches, report folder failures and prune missing folders after successful full scans.
+- Add a Windows Manager shortcut and setup retry. Keep the CLI and desktop confirmation. Tool counts are now 34 and 39.
+
 ## 1.4.1
 
 - Reuse folder listings during unrestricted full refreshes. Recheck selected subtrees between batches and report live progress without note identifiers.

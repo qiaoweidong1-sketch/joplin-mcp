@@ -1,5 +1,6 @@
 """Local, incremental Joplin indexing and search."""
 
+import hashlib
 import math
 import os
 import re
@@ -40,6 +41,13 @@ def _initialize(db):
     )
     db.execute("create table if not exists scans(folder text primary key, checked integer)")
     db.execute("create index if not exists docs_by_folder on docs(folder,id)")
+    db.execute("create table if not exists vector_model(name text primary key)")
+    model = db.execute("select name from vector_model").fetchone()
+    if not model or model[0] != MODEL:
+        if model or MODEL != "bge-m3":
+            db.execute("update parts set vec=null where vec is not null")
+        db.execute("delete from vector_model")
+        db.execute("insert into vector_model values (?)", (MODEL,))
     db.execute("create table if not exists tracked(folder text primary key)")
     db.execute("create table if not exists recheck(id text primary key)")
     db.execute("create table if not exists failures(id text primary key, folder text, error text)")
@@ -216,19 +224,31 @@ _LOCK = threading.RLock()
 
 def store_doc(db, row, data):
     nid = row["id"]
+
+    # Only compare inputs from this note. Embeddings include the title.
+    def signature(text):
+        return hashlib.sha256(text.encode()).digest()
+
+    previous = {
+        signature(text): vec
+        for text, vec in db.execute(
+            "select txt,vec from parts join docs on doc=id where id=? and title=? and vec is not null",
+            (nid, row["title"]),
+        )
+    }
     db.execute("delete from docs where id=?", (nid,))
     db.execute(
         "insert into docs values(?,?,?,?,?)",
         (nid, row["parent_id"], row["title"], row["updated_time"], int(time.time())),
     )
-    db.executemany(
-        "insert into parts values(?,?,?,?,NULL)",
-        (
-            (nid, src, pos, text[pos : pos + 900])
-            for src, text in data.items()
-            for pos in range(0, max(1, len(text)), 800)
-        ),
-    )
+
+    def chunks():
+        for src, text in data.items():
+            for pos in range(0, max(1, len(text)), 800):
+                chunk = text[pos : pos + 900]
+                yield nid, src, pos, chunk, previous.get(signature(chunk)) if previous else None
+
+    db.executemany("insert into parts values(?,?,?,?,?)", chunks())
     db.execute("delete from failures where id=?", (nid,))
     db.execute("delete from recheck where id=?", (nid,))
 
@@ -241,7 +261,8 @@ def refresh_written(current, old):
     folder = current["parent_id"]
     with _LOCK:
         for fid in (folder, old.get("parent_id")):
-            _SCANS.pop((DB, fid), None)
+            for owner in ("manual", "worker"):
+                _SCANS.pop((DB, fid, owner), None)
         with database() as db:
             tracked = db.execute(
                 "select 1 from tracked where folder=? union select 1 from scans where folder=? union select 1 from docs where folder=? limit 1",
@@ -293,16 +314,59 @@ def sync_index(notebook_id: str, batch_size: int = 20, refresh_ocr: bool = False
     if not 1 <= batch_size <= 100:
         raise ValueError("batch_size 取 1~100")
     j.path_for(folder)
-    return _sync_batch(folder, batch_size, refresh_ocr)
+    # Coordinate scheduled, GUI and manual processes without blocking searches.
+    # Hold a lease only for the duration of this call.
+    with scan_lease():
+        return _sync_batch(folder, batch_size, refresh_ocr)
 
 
-def _sync_batch(folder, batch_size, refresh_ocr=False):
+@contextmanager
+def scan_lease():
+    from contextlib import closing
+
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(DB) + ".worker", timeout=0)) as lease:
+        try:
+            lease.execute("begin immediate")
+        except sqlite3.OperationalError as error:
+            raise RuntimeError("索引正在使用或不可用，请稍后再试") from error
+        yield
+
+
+def prune_missing(visible):
+    """Only after a successful unrestricted all-folder pass. Confirm missing roots live."""
+    if j.POLICY.restricted or not visible or not DB.is_file():
+        return 0
+    with _LOCK, database() as db:
+        known = {
+            r[0]
+            for r in db.execute(
+                "select folder from tracked union select folder from docs union select folder from scans union select folder from failures"
+            )
+        }
+        missing = known - visible
+        if not missing or visible != j.visible_folders():
+            return 0
+        removed = 0
+        for fid in missing:
+            db.execute(
+                "delete from recheck where id in (select id from docs where folder=?)", (fid,)
+            )
+            removed += db.execute("delete from docs where folder=?", (fid,)).rowcount
+            for table in ("scans", "failures", "tracked"):
+                db.execute(f"delete from {table} where folder=?", (fid,))
+            for owner in ("manual", "worker"):
+                _SCANS.pop((DB, fid, owner), None)
+        return removed
+
+
+def _sync_batch(folder, batch_size, refresh_ocr=False, owner="manual"):
     """Internal batch for a validated folder. Public calls always check the current tree."""
     with _LOCK:
         for key, work in list(_SCANS.items()):
             if work.expires <= time.monotonic():
                 _SCANS.pop(key, None)
-        key = (DB, folder)
+        key = (DB, folder, owner)
         if refresh_ocr or key not in _SCANS:
             _SCANS[key] = begin_scan(folder, refresh_ocr)
         scan = _SCANS[key]

@@ -16,14 +16,17 @@ Section
   SetOutPath "$INSTDIR"
   File /r "dist\stage\*.*"
   CreateShortcut "$SMPROGRAMS\Joplin MCP ${VERSION}.lnk" "$INSTDIR\START.cmd"
+  CreateShortcut "$SMPROGRAMS\Joplin MCP ${VERSION} Manager.lnk" "$INSTDIR\START.cmd" "--manager"
   DetailPrint "Configuring Joplin MCP (read-only by default, preserving an explicit write mode)..."
+  setup:
   ClearErrors
   ExecWait '"$SYSDIR\cmd.exe" /D /C .\START.cmd --install' $0
   IfErrors failed
   IntCmp $0 0 done failed failed
   exists:
-    MessageBox MB_OK "This version is already installed. Open $INSTDIR\START.cmd to configure it." /SD IDOK
-    Goto done
+    MessageBox MB_YESNO|MB_DEFBUTTON2 "This version already exists. Retry dependency setup and Codex configuration? Existing source files will be kept." /SD IDNO IDNO done
+    SetOutPath "$INSTDIR"
+    Goto setup
   failed:
     SetErrorLevel 1
     MessageBox MB_OK|MB_ICONEXCLAMATION "Setup is incomplete. Check Python 3.10+, open Joplin Web Clipper and retry using $INSTDIR\START.cmd." /SD IDOK

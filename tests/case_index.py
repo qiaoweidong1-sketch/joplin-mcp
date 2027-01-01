@@ -72,8 +72,9 @@ with tempfile.TemporaryDirectory() as tmp:
     del docs[M]
     r = s.sync_index(A)
     assert r["updated"] == r["removed"] == 1
-    assert s.index_status()["folders"][0]["pending_vectors"] == 2
-    assert not s.semantic_search("Plants")["items"]
+    assert s.index_status()["folders"][0]["pending_vectors"] == 1  # unchanged OCR keeps its vector
+    assert not s.semantic_search("Plants", mode="keyword")["items"]
+    assert all(x["id"] != M for x in s.semantic_search("Plants")["items"])
     assert s.sync_index(A, refresh_ocr=True)["updated"] == 1
     print("PASS incremental, OCR, vectors (stub), links, organize, chat")
     if len(sys.argv) > 1:

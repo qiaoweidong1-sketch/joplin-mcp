@@ -11,7 +11,7 @@ Use a local STDIO client to find notes in Joplin Desktop, inspect images and doc
 1. Install Python 3.10 or later with pip and Tk. Open Joplin Desktop, let it sync and enable the Web Clipper service in Options.
 2. Download the Windows installer and the matching SHA256SUMS.txt from [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest). Check the installer with `Get-FileHash` in PowerShell. The installer is unsigned and installs under the current user, starting in read-only mode on a fresh install. Alternatively, extract the ZIP to a permanent directory, run `START.cmd` and press **2**.
 3. Enter the local Clipper token at the hidden prompt. It is stored using the system keyring. Never paste it into chat. The first setup downloads Python dependencies and backs up the existing Codex configuration before updating its Joplin entry.
-4. Restart Codex and start a new local session. Ask it to call only `health_check`. Expect `connection=ok`, `version=1.4.1`, `write=false` and 33 registered tools on a fresh install. See [other clients](CLIENTS.md) for manual configuration.
+4. Restart Codex and start a new local session. Ask it to call only `health_check`. Expect `connection=ok`, `version=1.5.0`, `write=false` and 34 registered tools on a fresh install. See [other clients](CLIENTS.md) for manual configuration.
 
 If `connection=credential_or_api_error`, check `connection_detail`. For `credential_access_denied`, run menu 3 as the installing Windows user before changing any token. Check the OS keyring for `credential_store_error`, the local profile and token for `credential_missing` or `authorization_rejected`, and the Clipper API for `api_error`. Diagnostics never perform a test write.
 
@@ -37,7 +37,7 @@ The server publishes all four MCP hints for every tool. A client may prompt abou
 
 | Key | Action |
 | --- | --- |
-| 1 | Enable locally confirmed writes. Adds apply_note, apply_batch, add_tag, create_notebook and apply_notebook_changes (38 tools in total). |
+| 1 | Enable locally confirmed writes. Adds apply_note, apply_batch, add_tag, create_notebook and apply_notebook_changes (39 tools in total). |
 | 2 | Configure read-only access to Joplin. Local indexes and exports can still be created. |
 | 3 | Check configuration paths, connection, write mode and optional tools. |
 | 4 | Index selected notebooks. Use an interval for periodic refresh while the window is open. |
@@ -48,13 +48,21 @@ The server publishes all four MCP hints for every tool. A client may prompt abou
 
 To upgrade, run the new installer or extract the archive to a new permanent directory and run `UPGRADE.cmd`. The upgrade preserves a previously enabled, explicit `--write` configuration with local confirmation. Restart the client and verify the version. Keep old installation folders and config backups for rollback. Each installer uses a separate directory under `%LOCALAPPDATA%\JoplinMCP\versions`. The management menu checks GitHub for updates when dependencies are available. Set `JOPLIN_CHECK_UPDATES=0` to opt out. The server itself does not check for updates.
 
+## Desktop manager and reading
+
+After setup, open the Manager shortcut or choose **9** in START.cmd. Python with Tk is required. Check connection, OCR settings, cache size, scan progress and Ollama availability. Choose visible subtrees and configure write mode, interval and `JOPLIN_CONFIRM_SECONDS` (30–300 seconds). Saving backs up the current configuration. Restart the client and manager afterwards. Manual scans use saved settings and can be stopped between batches. Re-running the same installer offers dependency and configuration repair without replacing source files.
+
+Use `read_markdown` for a paged outline of ATX headings outside fenced code. Pass `section_line` and `expected_updated_time` to read a section with its children. For recursive listings pass `next_cursor` as `cursor` with the original filters and page size, omitting page. Snapshots expire after 90 seconds. Fall back to numbered pages for more than 100,000 records. Versioned continuations of long notes check live metadata and may reuse in-memory text for 60 seconds outside restricted mode.
+
+Only a successful unrestricted full scan with a nonempty, reconfirmed tree prunes missing notebooks. Matching text chunks within the same note can reuse embeddings if the title and model name match. A changed model behind the same tag may require a fresh index.
+
 ## Automatic refresh and batch reads
 
 Use menu **8** after setup. Enter `all` for every visible folder, comma-separated notebook IDs for selected subtrees, or `0` to disable (default). Choose 1–1440 minutes, default 30. Type `YES` and restart the client. Other clients can set `JOPLIN_AUTO_INDEX` and `JOPLIN_INDEX_MINUTES` in the server environment.
 
 The worker runs at startup and waits between scans until the MCP process exits. It lists metadata, reads changed or missing notes, retries failed items and removes obsolete entries in scanned folders. It uses local SQLite and configured OCR, never builds vectors or edits notes. Disabling refresh or removing a folder from scope leaves prior caches intact. Use access rules for permissions. Check `health_check.auto_index` in the running client for the latest result. A busy worker checks again within 60 seconds. Inspect progress and next_attempt (Unix seconds) for live status. Invalid configuration disables the worker.
 
-Call `list_notes_recursive` with a notebook ID, optional exclusive `updated_after` in Unix milliseconds and page size up to 100. Pass 1–10 distinct IDs to `read_notes_batch` in the desired order. The body budget is 30,000 characters total. Continue truncated entries with `read_note` using `next_offset`. Local write confirmations expire after 150 seconds.
+Call `list_notes_recursive` with a notebook ID, optional exclusive `updated_after` in Unix milliseconds and page size up to 100. Pass 1–10 distinct IDs to `read_notes_batch` in the desired order. The body budget is 30,000 characters total. Continue truncated entries with `read_note` using `next_offset`. Local write confirmations expire after 150 seconds by default.
 
 To resume multiple notes, send only unfinished IDs with parallel arrays `offsets` and `expected_updated_times` taken from the previous response. A stale revision stops the entire call. Each note is checked at read time. This does not guarantee an atomic snapshot across notes.
 

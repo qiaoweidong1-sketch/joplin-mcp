@@ -43,7 +43,14 @@ env = {{ JOPLIN_ENABLE_WRITE = "{int(write)}", JOPLIN_OCR_LANG = "{lang}", JOPLI
 '''
 
 
-EXTRA_KEYS = ("JOPLIN_DATA_DIR", ALLOW, DENY, "JOPLIN_AUTO_INDEX", "JOPLIN_INDEX_MINUTES")
+EXTRA_KEYS = (
+    cfg.CONFIRM_KEY,
+    "JOPLIN_DATA_DIR",
+    ALLOW,
+    DENY,
+    "JOPLIN_AUTO_INDEX",
+    "JOPLIN_INDEX_MINUTES",
+)
 
 
 def merge(raw, section):
@@ -231,10 +238,12 @@ def install(write):
     print("请完全退出桌面端并重新打开本地会话。")
 
 
-def update_config(path, section):
+def update_config(path, section, *, expected=None):
     """Validate before making a backup. Never replace a concurrently edited file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = path.read_bytes() if path.exists() else b""
+    if expected is not None and raw != expected:
+        raise ValueError("配置文件已改变，请重新打开管理器")
     result = merge(raw.decode("utf-8-sig"), section).encode("utf8")
     if raw == result:
         return

@@ -14,7 +14,7 @@ STAGE = DIST / "stage"
 # Explicit allowlist. Never recursively ship a working copy, tokens, snapshots or dependencies.
 RUNTIME = """README.md README.en.md SECURITY.md LICENSE CLIENTS.md CHANGELOG.md CONTRIBUTING.md
 START.cmd UPGRADE.cmd requirements.txt server.py joplin_core.py runtime_config.py knowledge.py notebook_changes.py
-index_worker.py manage.py access.py matching.py updates.py selftest.py check.py
+index_worker.py reading.py dashboard.py manage.py access.py matching.py updates.py selftest.py check.py
 tests/__init__.py tests/case_edits.py tests/case_index.py tests/case_suite.py
 tests/stdio_fixture.py tests/test_runtime.py tests/test_notebooks.py tests/test_storage.py tests/test_release.py""".split()
 SOURCE = (

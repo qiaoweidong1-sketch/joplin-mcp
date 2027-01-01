@@ -19,6 +19,7 @@ if errorlevel 1 (
 py -3 -m venv .venv
 if errorlevel 1 goto fail
 :ready
+if /I "%~1"=="--manager" goto manager
 if /I "%~1"=="--install" (
   set "n=upgrade"
   goto setup
@@ -33,8 +34,10 @@ echo 5  Offline self tests
 echo 6  Check GitHub for updates
 echo 7  Roll back Codex to a previous installation
 echo 8  Configure automatic index refresh
-choice /C 12345678 /N /M "Choose 1-8: "
+echo 9  Open local management dashboard
+choice /C 123456789 /N /M "Choose 1-9: "
 set "n=%errorlevel%"
+if "%n%"=="9" goto manager
 if "%n%"=="8" goto autoindex
 if "%n%"=="7" goto rollback
 if "%n%"=="6" goto updates
@@ -71,6 +74,10 @@ if errorlevel 1 (
 "%P%" selftest.py
 if errorlevel 1 goto fail
 goto done
+:manager
+"%P%" dashboard.py
+if errorlevel 1 goto fail
+exit /b 0
 :autoindex
 "%P%" manage.py auto-index
 if errorlevel 1 goto fail

@@ -1,7 +1,7 @@
 name: Offline tests
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/1.5-manager']
     tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:

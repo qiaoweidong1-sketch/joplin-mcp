@@ -5,7 +5,17 @@ from pathlib import Path
 
 import httpx
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
+CONFIRM_KEY = "JOPLIN_CONFIRM_SECONDS"
+
+
+def confirmation_seconds(env=None):
+    value = int((os.environ if env is None else env).get(CONFIRM_KEY, "150"))
+    if not 30 <= value <= 300:
+        raise ValueError("确认窗口时限为 30–300 秒")
+    return value
+
+
 DEFAULT_PORT = 41184
 CLIPPER_PORTS = range(DEFAULT_PORT, 41195)
 WRITE_FLAG = "JOPLIN_ENABLE_WRITE"

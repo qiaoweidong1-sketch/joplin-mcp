@@ -12,10 +12,12 @@ from unittest.mock import patch
 
 import httpx
 
+import dashboard
 import index_worker as iw
 import joplin_core as j
 import knowledge as k
 import manage
+import reading
 import server
 import updates
 from access import ALLOW, DENY, Policy
@@ -47,6 +49,8 @@ class ReleaseTests(unittest.TestCase):
             patch.object(j, "confirm", return_value=True),
             patch.object(j, "POLICY", Policy.load({})),
             patch.object(k, "_SCANS", {}),
+            patch.object(reading, "bodies", reading.Cache(4000000)),
+            patch.object(reading, "pages", reading.Cache(100000)),
             patch.object(j, "WRITE", True),
             patch.object(j, "api", side_effect=self.api),
             patch.object(
@@ -107,7 +111,7 @@ class ReleaseTests(unittest.TestCase):
                         with self.assertRaises(sqlite3.OperationalError):
                             db.execute("delete from main.docs")
                     self.assertEqual(k.DB.read_bytes(), before)
-                self.assertEqual(list(k.DB.parent.iterdir()), [k.DB])
+                self.assertEqual(set(k.DB.parent.iterdir()), {k.DB, Path(str(k.DB) + ".worker")})
 
     def test_vector_fill_preserves_a_concurrent_result(self):
         k.sync_index(A)
@@ -485,3 +489,153 @@ class ReleaseTests(unittest.TestCase):
             self.assertGreater(worker.snapshot()["next_attempt"], worker.snapshot()["last_attempt"])
         finally:
             lease.close()
+
+    def test_cursor_thousand_notes_one_pass(self):
+        self.notes = {f"{i:032x}": row(f"{i:032x}", D) for i in range(1000)}
+        expected = sorted(self.notes)
+        part = server.list_notes_recursive(D)
+        actual = []
+        self.notes[M] = row(M, D)
+        while True:
+            actual.extend(n["id"] for n in part["items"])
+            if not part["has_more"]:
+                break
+            part = server.list_notes_recursive(D, cursor=part["next_cursor"])
+        self.assertEqual(actual, expected)
+        self.assertEqual(self.listings, 10)
+
+    def test_cursor_scope_expiry_and_permission(self):
+        j.POLICY = Policy.load({ALLOW: A})
+        self.notes[M] = row(M, B)
+        token = server.list_notes_recursive(A, page_size=1)["next_cursor"]
+        self.assertRaises(ValueError, server.list_notes_recursive, B, page_size=1, cursor=token)
+        self.notes[M]["parent_id"] = D
+        self.assertRaises(ValueError, server.list_notes_recursive, A, page_size=1, cursor=token)
+        with patch("reading.time.monotonic", return_value=1e18):
+            self.assertRaises(ValueError, server.list_notes_recursive, A, page_size=1, cursor=token)
+
+    def test_long_read_checks_metadata_and_body_once(self):
+        self.notes[N]["body"] = "长" * 90000
+        with patch.object(j, "note", wraps=j.note) as full:
+            for start in range(0, 90000, 3000):
+                result = server.read_notes_batch([N], 3000, [start], [10])
+                self.assertEqual(len(result[0]["body"]), 3000)
+            self.assertEqual(full.call_count, 1)
+            self.notes[N].update(updated_time=11, body="changed")
+            self.assertRaises(ValueError, j.read_note, N, 3000, 3000, 10)
+            self.assertEqual(j.read_note(N)["body"], "changed")
+
+    def test_markdown_duplicate_titles_fences_and_revision(self):
+        self.notes[N]["body"] = "# A\n~~~sv\n# ignored\n~~~\n## B\ntext\n# A\nlast"
+        outline = server.read_markdown(N)["outline"]
+        self.assertEqual([x["line"] for x in outline], [1, 5, 7])
+        section = server.read_markdown(N, 1, expected_updated_time=10)
+        self.assertTrue(section["body"].endswith("text\n"))
+        self.assertNotIn("last", section["body"])
+        self.assertEqual(server.read_markdown(N, 5, 0, 3, 10)["next_offset"], 3)
+        self.assertRaises(ValueError, server.read_markdown, N, 5)
+        self.notes[N]["updated_time"] = 12
+        self.assertRaises(ValueError, server.read_markdown, N, 5, 0, 3, 10)
+
+    def test_vector_reuse_matches_inputs(self):
+        self.notes[N]["body"] = "a" * 800 + "b" * 800 + "c" * 800
+        k.sync_index(A)
+        with patch.object(k, "embed", side_effect=lambda x: [array("f", [1, 0]) for _ in x]):
+            self.assertEqual(k.build_vectors(A)["processed"], 3)
+            self.notes[N].update(body=self.notes[N]["body"][:-1] + "z", updated_time=11)
+            k.sync_index(A)
+            self.assertEqual(k.build_vectors(A)["processed"], 1)
+            self.notes[N].update(title="changed", updated_time=12)
+            k.sync_index(A)
+            self.assertEqual(k.build_vectors(A)["processed"], 3)
+
+    def test_orphan_cleanup_only_on_full_success(self):
+        self.notes[M] = row(M, D, "removed")
+        k.sync_index(D)
+        self.books.pop()
+        worker = iw.Worker({iw.MODE: A})
+        worker.cycle()
+        self.assertTrue(k.semantic_search("removed", mode="keyword")["items"])
+        j.POLICY = Policy.load({ALLOW: A})
+        worker = iw.Worker({iw.MODE: "all"})
+        worker.cycle()
+        j.POLICY = Policy.load({})
+        self.assertTrue(k.semantic_search("removed", mode="keyword")["items"])
+        worker.cycle()
+        self.assertEqual(worker.snapshot()["last_result"]["removed"], 1)
+        self.assertFalse(k.semantic_search("removed", mode="keyword")["items"])
+
+    def test_manual_scan_honors_worker_lease(self):
+        with k.scan_lease():
+            self.assertRaises(RuntimeError, k.sync_index, A)
+        self.assertEqual(k.sync_index(A)["updated"], 1)
+
+    def test_worker_continues_and_publishes_aggregate(self):
+        self.notes[M] = row(M, D)
+        orig = k._sync_batch
+
+        def flaky(fid, *args, **kwargs):
+            if fid == A:
+                raise RuntimeError("secret")
+            return orig(fid, *args, **kwargs)
+
+        with patch.object(k, "_sync_batch", side_effect=flaky):
+            worker = iw.Worker({iw.MODE: "all"}, publish=True)
+            worker.cycle()
+        result = dashboard.read_progress(k.DB.with_suffix(".progress.json"))
+        self.assertEqual(result["state"], "partial")
+        self.assertEqual(result["last_result"]["updated"], 1)
+        self.assertNotIn("secret", str(result))
+        self.assertNotIn(M, str(result))
+
+    def test_dashboard_safe_merge_and_conflict(self):
+        path = self.tmp / "config.toml"
+        raw = (
+            'other = "keep"\n'
+            + manage.settings(False).replace(
+                "env = {", 'env = { JOPLIN_DENY_NOTEBOOKS = "' + D + '", '
+            )
+        ).encode()
+        path.write_bytes(raw)
+        with patch.object(manage, "CFG", path), redirect_stdout(StringIO()):
+            self.assertRaises(ValueError, dashboard.save, raw, "all", 30, 0, True)
+            self.assertEqual(path.read_bytes(), raw)
+            dashboard.save(raw, A, 15, 180, True)
+            new = path.read_bytes()
+            entry = dashboard.installed(new)
+            self.assertEqual(entry["args"][1], "--write")
+            self.assertEqual(entry["env"][DENY], D)
+            self.assertEqual(entry["env"]["JOPLIN_CONFIRM_SECONDS"], "180")
+            self.assertIn(b"keep", new)
+            self.assertRaises(ValueError, dashboard.save, raw, "0", 30, 90, False)
+            self.assertEqual(path.read_bytes(), new)
+            dashboard.save(new, "0", 30, 90, False)
+            self.assertEqual(manage.read_settings()["args"][1], "--read-only")
+
+    @unittest.skipUnless(os.name == "nt" or os.getenv("DISPLAY"), "requires a display")
+    def test_dashboard_widgets(self):
+        import tkinter as tk
+
+        root = tk.Tk()
+        try:
+            panel = dashboard.Dashboard(root, manage.settings(False).encode(), probe=False)
+            root.update()
+            self.assertTrue(root.winfo_ismapped())
+            self.assertEqual(len(panel.tabs.tabs()), 3)
+            self.assertEqual(panel.mode.get(), "0")
+            self.assertFalse(panel.write.get())
+            for index in range(3):
+                panel.tabs.select(index)
+                root.update()
+                frame = root.nametowidget(panel.tabs.select())
+                self.assertTrue(frame.winfo_ismapped())
+                self.assertGreater(frame.winfo_width(), 100)
+                self.assertEqual(panel.tabs.index("current"), index)
+            with (
+                patch("tkinter.messagebox.askyesno", return_value=False),
+                patch.object(dashboard, "save") as writer,
+            ):
+                panel.commit()
+                writer.assert_not_called()
+        finally:
+            root.destroy()

@@ -24,6 +24,7 @@ import index_worker as iw
 import joplin_core as j
 import knowledge as k
 import notebook_changes  # noqa: F401  Registers notebook tools after selecting the access mode.
+import reading
 from joplin_core import mcp, valid
 
 if __name__ == "__main__":
@@ -313,11 +314,12 @@ def read_notes_batch(
     result = []
     for i, key in enumerate(keys):
         offset = offsets[i] if offsets is not None else 0
-        row = j.read_note(key, offset=offset, limit=limit_per_note)
-        if valid(row["id"]) != key or (
-            expected_updated_times is not None and row["updated_time"] != expected_updated_times[i]
-        ):
-            raise ValueError(f"第 {i + 1} 篇笔记版本已变化，请重新读取")
+        row = j.read_note(
+            key,
+            offset,
+            limit_per_note,
+            expected_updated_times[i] if expected_updated_times is not None else None,
+        )
         if offset > row["total_chars"]:
             raise ValueError("续读位置超出正文范围")
         result.append(row)
@@ -330,13 +332,18 @@ def read_notes_batch(
     )
 )
 def list_notes_recursive(
-    notebook_id: str, updated_after: int = 0, page: int = 1, page_size: int = 50
+    notebook_id: str, updated_after: int = 0, page: int = 1, page_size: int = 50, cursor: str = ""
 ) -> dict:
-    """递归列出可见子树中更新时间严格晚于指定 Unix 毫秒的元数据。按时间倒序，页码从 1 开始。"""
+    """递归列出可见子树中更新时间严格晚于指定 Unix 毫秒的元数据。按时间倒序，页码从 1 开始。优先原样传 next_cursor 到 cursor 续页，保留筛选及页大小，省略 page。"""
     if updated_after < 0 or page < 1 or not 1 <= page_size <= 100:
         raise ValueError("请核对时间、页码和每页数量（1–100）")
+    scope = (valid(notebook_id), updated_after, page_size, j.POLICY)
+    if cursor:
+        if page != 1:
+            raise ValueError("游标与页码不能同时指定")
+        return reading.paginate(scope, None, 1, page_size, cursor)
     items = {}
-    for book in iw.folders({valid(notebook_id)}):
+    for book in iw.folders({scope[0]}):
         folder = valid(book["id"])
         for row in k.rows(
             "/folders/" + folder + "/notes", j.META, order_by="updated_time", order_dir="DESC"
@@ -354,12 +361,54 @@ def list_notes_recursive(
                         path=book["path"],
                     )
     result = sorted(items.values(), key=lambda n: (-n["updated_time"], n["id"]))
-    start = (page - 1) * page_size
-    return dict(
-        items=result[start : start + page_size],
-        total=len(result),
-        has_more=start + page_size < len(result),
+    return reading.paginate(scope, result, page, page_size, "")
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
     )
+)
+def read_markdown(
+    note_id: str,
+    section_line: int = 0,
+    offset: int = 0,
+    limit: int = 6000,
+    expected_updated_time: int | None = None,
+) -> dict:
+    """默认列出 Markdown # 标题大纲（每页 100 项）。传标题行号和大纲的 updated_time 读取含子节的章节。offset 在大纲按条、章节按字符计。"""
+    if section_line < 0 or offset < 0 or not 1 <= limit <= 30000:
+        raise ValueError("请核对行号、偏移和长度")
+    if section_line and expected_updated_time is None:
+        raise ValueError("读取章节须提供大纲版本")
+    doc = reading.document(note_id, expected_updated_time)
+    if doc.get("markup_language", 1) != 1:
+        raise ValueError("仅支持 Markdown")
+    body = doc.get("body") or ""
+    entries = reading.headings(body)
+    result = dict(id=doc["id"], title=doc["title"], updated_time=doc["updated_time"])
+    if not section_line:
+        end = offset + 100
+        return dict(
+            **result,
+            total=len(entries),
+            outline=entries[offset:end],
+            next_offset=end if end < len(entries) else None,
+        )
+    for item in entries:
+        if item["line"] == section_line:
+            length = item["end"] - item["start"]
+            if offset > length:
+                raise ValueError("超出章节范围")
+            end = min(offset + limit, length)
+            return dict(
+                **result,
+                section=item,
+                total_chars=length,
+                body=body[item["start"] + offset : item["start"] + end],
+                next_offset=end if end < length else None,
+            )
+    raise ValueError("请使用大纲返回的标题行号")
 
 
 if __name__ == "__main__":

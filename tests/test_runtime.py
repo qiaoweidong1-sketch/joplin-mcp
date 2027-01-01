@@ -27,7 +27,7 @@ A, B, F = [x * 32 for x in "abf"]
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 QUERIES = set(
     """
-    health_check list_notes_recursive read_notes_batch list_notebooks list_notes search_notes read_note list_resources read_image
+    health_check read_markdown list_notes_recursive read_notes_batch list_notebooks list_notes search_notes read_note list_resources read_image
     list_tags list_links audit_notebook list_backups list_notebook_backups note_tags read_document
     pdf_page_image index_status semantic_search related_notes plan_organization
 """.split()
@@ -317,7 +317,11 @@ class LocalIndex(unittest.TestCase):
             patch.object(k.sqlite3, "connect", wraps=k.sqlite3.connect) as connect,
         ):
             self.assertEqual(k.sync_index(F, 25)["updated"], 25)
-            self.assertLessEqual(connect.call_count, 2)
+            # One cross-process lease plus the two existing index connections.
+            self.assertEqual(
+                sum(str(call.args[0]).endswith(".worker") for call in connect.call_args_list), 1
+            )
+            self.assertLessEqual(connect.call_count, 3)
             self.assertEqual(len(k.semantic_search("文", mode="keyword", limit=30)["items"]), 25)
             self.assertEqual(k.sync_index(F, 25)["updated"], 0)
 
@@ -357,7 +361,7 @@ class Stdio(unittest.TestCase):
                     await session.initialize()
                     tools = (await session.list_tools()).tools
                     names = {t.name for t in tools}
-                    count = 38 if write else 33
+                    count = 39 if write else 34
                     self.assertEqual(len(names), count)
                     self.assertEqual(
                         names, set(EXPECTED) if write else set(EXPECTED) - (ADDITIONS | EDITS)
