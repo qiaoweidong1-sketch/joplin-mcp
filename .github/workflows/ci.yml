@@ -2,6 +2,7 @@ name: Offline tests
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:
 
@@ -50,3 +51,81 @@ jobs:
           (cd joplin-mcp && python selftest.py)
           cd stage
           python selftest.py --media
+
+  release:
+    needs: tests
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref_type == 'tag' ||
+       (github.ref == 'refs/heads/main' && github.event.before == 'adfe7f9540fdfa0dcfbf1833d285796a28434997' &&
+        startsWith(github.event.head_commit.message, 'Release v1.4.1')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency: release-${{ github.repository }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Match the release to the source version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^VERSION = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' runtime_config.py)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          else
+            [[ "$version" == "1.4.1" ]]
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build and verify the exact release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y nsis
+          python3 build_release.py
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          unzip -t "joplin-mcp-$VERSION.zip" > /dev/null
+          if [[ "$VERSION" == "1.4.1" ]]; then
+            cat > notes.md <<'NOTES'
+          ## Joplin MCP 1.4.1
+
+          - 在 START.cmd 选择 8 开启自动增量索引。默认关闭，开启后随 MCP 启动，每轮结束后默认等待 30 分钟。
+          - 支持递归按更新时间筛选、最多 10 篇笔记批量续读及版本检查。
+          - 新增索引进度和写入确认倒计时。只读模式有 33 个工具，启用写入后共 38 个。
+          - Windows 用户请下载 Setup.exe，升级前保留旧版本。安装程序未签名，请核对 SHA256SUMS.txt。
+          - Requires Python 3.10+ and Joplin Desktop with Web Clipper enabled. The installer is unsigned.
+
+          NOTES
+            sed -n '/^## 1\.4\.1$/,/^## 1\.3\.1$/{ /^## 1\.3\.1$/!p; }' ../CHANGELOG.md >> notes.md
+          else
+            awk -v v="$VERSION" '/^## / {show=($2==v)} show' ../CHANGELOG.md > notes.md
+          fi
+          test -s notes.md
+      - name: Publish the installer, source and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          args=(--verify-tag)
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+            [[ "$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq 'length')" == 0 ]]
+            args=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$tag" "${args[@]}" --draft --title "Joplin MCP $tag" --notes-file notes.md \
+            "Joplin-MCP-$VERSION-Setup.exe" "joplin-mcp-$VERSION.zip" SHA256SUMS.txt
+          test "$(gh release view "$tag" --json assets --jq '.assets | length')" = 3
+          gh release edit "$tag" --draft=false
+          gh release download "$tag" --dir verify
+          cmp SHA256SUMS.txt verify/SHA256SUMS.txt
+          (cd verify && sha256sum -c SHA256SUMS.txt)
+          gh release view "$tag" --json url,assets --jq '.url, (.assets[] | [.name, .size] | @tsv)'
