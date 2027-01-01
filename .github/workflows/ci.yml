@@ -1,7 +1,7 @@
 name: Offline tests
 on:
   push:
-    branches: [main, 'feature/1.5-manager']
+    branches: [main]
     tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:
@@ -57,8 +57,8 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       (github.ref_type == 'tag' ||
-       (github.ref == 'refs/heads/main' && github.event.before == 'adfe7f9540fdfa0dcfbf1833d285796a28434997' &&
-        startsWith(github.event.head_commit.message, 'Release v1.4.1')))
+       (github.ref == 'refs/heads/main' && github.event.before == 'e46a4ad00d6c3d64e710add8b3f7360a0a505e06' &&
+        startsWith(github.event.head_commit.message, 'Release v1.5.0')))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -77,7 +77,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_NAME" == "v$version" ]]
           else
-            [[ "$version" == "1.4.1" ]]
+            [[ "$version" == "1.5.0" ]]
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Build and verify the exact release archives
@@ -90,18 +90,18 @@ jobs:
           cd dist
           sha256sum -c SHA256SUMS.txt
           unzip -t "joplin-mcp-$VERSION.zip" > /dev/null
-          if [[ "$VERSION" == "1.4.1" ]]; then
+          if [[ "$VERSION" == "1.5.0" ]]; then
             cat > notes.md <<'NOTES'
-          ## Joplin MCP 1.4.1
+          ## Joplin MCP 1.5.0
 
-          - 在 START.cmd 选择 8 开启自动增量索引。默认关闭，开启后随 MCP 启动，每轮结束后默认等待 30 分钟。
-          - 支持递归按更新时间筛选、最多 10 篇笔记批量续读及版本检查。
-          - 新增索引进度和写入确认倒计时。只读模式有 33 个工具，启用写入后共 38 个。
+          - 在 START.cmd 选择 9 打开图形管理器，查看诊断、选择笔记本、管理索引并调整确认超时。
+          - 新增 Markdown 大纲和分节读取，支持版本检查和分页续读。只读模式提供 34 个工具，启用写入后共 39 个。
+          - 增量索引复用未变化内容的向量，区分手动与后台扫描。保留本机写入确认。
           - Windows 用户请下载 Setup.exe，升级前保留旧版本。安装程序未签名，请核对 SHA256SUMS.txt。
           - Requires Python 3.10+ and Joplin Desktop with Web Clipper enabled. The installer is unsigned.
 
           NOTES
-            sed -n '/^## 1\.4\.1$/,/^## 1\.3\.1$/{ /^## 1\.3\.1$/!p; }' ../CHANGELOG.md >> notes.md
+            awk -v v="$VERSION" '/^## / {show=($2==v); next} show' ../CHANGELOG.md >> notes.md
           else
             awk -v v="$VERSION" '/^## / {show=($2==v)} show' ../CHANGELOG.md > notes.md
           fi
