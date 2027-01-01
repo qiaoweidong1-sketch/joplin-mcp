@@ -91,7 +91,7 @@ async def test(clip):
             "apply_notebook_changes",
         }
         if (
-            len(names) != (36 if write else 31)
+            len(names) != (38 if write else 33)
             or not always <= names
             or any((name in names) != write for name in writes)
         ):

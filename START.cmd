@@ -32,8 +32,10 @@ echo 4  Index / scheduled refresh
 echo 5  Offline self tests
 echo 6  Check GitHub for updates
 echo 7  Roll back Codex to a previous installation
-choice /C 1234567 /N /M "Choose 1-7: "
+echo 8  Configure automatic index refresh
+choice /C 12345678 /N /M "Choose 1-8: "
 set "n=%errorlevel%"
+if "%n%"=="8" goto autoindex
 if "%n%"=="7" goto rollback
 if "%n%"=="6" goto updates
 if "%n%"=="5" goto tests
@@ -67,6 +69,10 @@ if errorlevel 1 (
   goto fail
 )
 "%P%" selftest.py
+if errorlevel 1 goto fail
+goto done
+:autoindex
+"%P%" manage.py auto-index
 if errorlevel 1 goto fail
 goto done
 :index

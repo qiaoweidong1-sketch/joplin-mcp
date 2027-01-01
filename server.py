@@ -20,6 +20,7 @@ if __name__ == "__main__":
 import httpx
 from mcp.types import ToolAnnotations
 
+import index_worker as iw
 import joplin_core as j
 import knowledge as k
 import notebook_changes  # noqa: F401  Registers notebook tools after selecting the access mode.
@@ -59,6 +60,7 @@ def diagnostics():
     return dict(
         build="JoplinHome",
         version=cfg.VERSION,
+        auto_index=iw.worker.snapshot(),
         joplin=status == "ok",
         connection=status,
         connection_detail=detail,
@@ -288,5 +290,83 @@ def pdf_page_image(
         return j.Image(data=out.getvalue(), format="jpeg")
 
 
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
+def read_notes_batch(
+    note_ids: list[str],
+    limit_per_note: int = 3000,
+    offsets: list[int] | None = None,
+    expected_updated_times: list[int] | None = None,
+) -> list[dict]:
+    """按输入顺序读取 1–10 篇不同笔记，正文总预算 30000 字符。续读时按 ID 顺序传 offsets 和 expected_updated_times，版本不同则整批停止。"""
+    if not 1 <= len(note_ids) <= 10 or not 1 <= limit_per_note <= 30000 // len(note_ids):
+        raise ValueError("每批 1–10 篇，正文预算共 30000 字符")
+    keys = [valid(n) for n in note_ids]
+    if len(set(keys)) != len(keys):
+        raise ValueError("请去除重复 ID")
+    for values in (offsets, expected_updated_times):
+        if values is not None and (len(values) != len(keys) or any(v < 0 for v in values)):
+            raise ValueError("偏移量和更新时间须与 ID 顺序一一对应，数值非负")
+    result = []
+    for i, key in enumerate(keys):
+        offset = offsets[i] if offsets is not None else 0
+        row = j.read_note(key, offset=offset, limit=limit_per_note)
+        if valid(row["id"]) != key or (
+            expected_updated_times is not None and row["updated_time"] != expected_updated_times[i]
+        ):
+            raise ValueError(f"第 {i + 1} 篇笔记版本已变化，请重新读取")
+        if offset > row["total_chars"]:
+            raise ValueError("续读位置超出正文范围")
+        result.append(row)
+    return result
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+    )
+)
+def list_notes_recursive(
+    notebook_id: str, updated_after: int = 0, page: int = 1, page_size: int = 50
+) -> dict:
+    """递归列出可见子树中更新时间严格晚于指定 Unix 毫秒的元数据。按时间倒序，页码从 1 开始。"""
+    if updated_after < 0 or page < 1 or not 1 <= page_size <= 100:
+        raise ValueError("请核对时间、页码和每页数量（1–100）")
+    items = {}
+    for book in iw.folders({valid(notebook_id)}):
+        folder = valid(book["id"])
+        for row in k.rows(
+            "/folders/" + folder + "/notes", j.META, order_by="updated_time", order_dir="DESC"
+        ):
+            if row["updated_time"] <= updated_after:
+                break
+            if row["parent_id"] == folder:
+                key = valid(row["id"])
+                if key not in items or items[key]["updated_time"] < row["updated_time"]:
+                    items[key] = dict(
+                        id=key,
+                        title=row["title"],
+                        parent_id=folder,
+                        updated_time=row["updated_time"],
+                        path=book["path"],
+                    )
+    result = sorted(items.values(), key=lambda n: (-n["updated_time"], n["id"]))
+    start = (page - 1) * page_size
+    return dict(
+        items=result[start : start + page_size],
+        total=len(result),
+        has_more=start + page_size < len(result),
+    )
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    iw.worker.start()
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        iw.worker.stop.set()
+        if iw.worker.thread:
+            iw.worker.thread.join(timeout=2)

@@ -746,6 +746,9 @@ def confirm(header, diff):
 
     def accept():
         nonlocal accepted
+        if time.monotonic() >= deadline:
+            tick()
+            return
         accepted = True
         window.destroy()
 
@@ -757,8 +760,25 @@ def confirm(header, diff):
         # Bring the prompt above the client briefly, without stealing key presses.
         window.attributes("-topmost", True)
         window.after(1800, lambda: window.attributes("-topmost", False))
-    window.after(150000, window.destroy)
+    countdown = tk.Label(window)
+    countdown.pack(side="bottom")
+    deadline = time.monotonic() + 150
+    expired = False
+
+    def tick():
+        nonlocal expired
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            expired = True
+            window.destroy()
+            return
+        countdown.configure(text=f"剩余 {int(remaining + 0.999)} 秒，超时自动取消")
+        window.after(250, tick)
+
+    tick()
     window.mainloop()
+    if expired:
+        raise TimeoutError("本机确认超时，未写入。请重新核对预览。")
     return accepted
 
 

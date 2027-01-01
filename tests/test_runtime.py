@@ -27,7 +27,7 @@ A, B, F = [x * 32 for x in "abf"]
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 QUERIES = set(
     """
-    health_check list_notebooks list_notes search_notes read_note list_resources read_image
+    health_check list_notes_recursive read_notes_batch list_notebooks list_notes search_notes read_note list_resources read_image
     list_tags list_links audit_notebook list_backups list_notebook_backups note_tags read_document
     pdf_page_image index_status semantic_search related_notes plan_organization
 """.split()
@@ -357,7 +357,7 @@ class Stdio(unittest.TestCase):
                     await session.initialize()
                     tools = (await session.list_tools()).tools
                     names = {t.name for t in tools}
-                    count = 36 if write else 31
+                    count = 38 if write else 33
                     self.assertEqual(len(names), count)
                     self.assertEqual(
                         names, set(EXPECTED) if write else set(EXPECTED) - (ADDITIONS | EDITS)

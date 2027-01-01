@@ -1,0 +1,13 @@
+name: Feature request / 功能建议
+description: Describe the workflow with fictional examples.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do and what should happen?
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Data access, local effects and confirmations needed

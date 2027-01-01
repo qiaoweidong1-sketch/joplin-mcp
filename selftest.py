@@ -23,6 +23,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="joplin-mcp-test-") as root:
         env = os.environ.copy()
         env.update(
+            JOPLIN_AUTO_INDEX="0",
+            JOPLIN_INDEX_MINUTES="30",
             JOPLIN_DATA_DIR=root,
             CODEX_HOME=root,
             JOPLIN_ENABLE_WRITE="0",

@@ -43,7 +43,7 @@ env = {{ JOPLIN_ENABLE_WRITE = "{int(write)}", JOPLIN_OCR_LANG = "{lang}", JOPLI
 '''
 
 
-EXTRA_KEYS = ("JOPLIN_DATA_DIR", ALLOW, DENY)
+EXTRA_KEYS = ("JOPLIN_DATA_DIR", ALLOW, DENY, "JOPLIN_AUTO_INDEX", "JOPLIN_INDEX_MINUTES")
 
 
 def merge(raw, section):
@@ -322,6 +322,28 @@ def read_settings():
         raise RuntimeError("无法读取 Codex TOML，未修改配置。") from None
 
 
+def configure_auto():
+    from index_worker import INTERVAL, MODE
+    from index_worker import settings as parse
+
+    opts = read_settings()
+    if opts.get("command") != str(PY) or (opts.get("args") or [""])[0] != str(HERE / "server.py"):
+        raise ValueError("请先安装当前版本")
+    print("开启后会在本机缓存可访问的笔记正文及 OCR 文本。不会写回笔记或生成向量。")
+    mode = (
+        input("0 关闭，all 全部，或输入笔记本 ID（含子目录，多个用英文逗号分隔）：").strip().lower()
+    )
+    interval = (input("刷新间隔（分钟，默认 30）：").strip() or "30") if mode != "0" else "30"
+    env = {MODE: mode, INTERVAL: interval}
+    parse(env)
+    if input("输入 YES 保存到 Codex 配置：").strip() != "YES":
+        return
+    if opts != read_settings():
+        raise ValueError("配置已变化")
+    update_config(CFG, tomlkit.dumps({"mcp_servers": {"joplin": {"env": env}}}))
+    print("已保存。请完全退出并重新启动 Codex。")
+
+
 def diagnose():
     opts = read_settings()
     args = opts.get("args", [])
@@ -355,7 +377,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="安装和检查 Joplin MCP。默认只读。")
     parser.add_argument(
         "command",
-        choices=("readonly", "write", "upgrade", "diagnose", "index", "check-update", "rollback"),
+        choices=(
+            "readonly",
+            "write",
+            "upgrade",
+            "diagnose",
+            "index",
+            "auto-index",
+            "check-update",
+            "rollback",
+        ),
         nargs="?",
         default="readonly",
     )
@@ -368,6 +399,8 @@ def main(argv=None):
         install(None)
     elif name == "diagnose":
         diagnose()
+    elif name == "auto-index":
+        configure_auto()
     elif name == "index":
         indexing()
     else:

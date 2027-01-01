@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import httpx
 
+import index_worker as iw
 import joplin_core as j
 import knowledge as k
 import manage
@@ -63,6 +64,8 @@ class ReleaseTests(unittest.TestCase):
         if path.startswith("/folders/") and path.endswith("/notes"):
             self.listings += 1
             entries = [n for n in self.notes.values() if n["parent_id"] == path.split("/")[2]]
+            if opts.get("order_by") == "updated_time":
+                entries.sort(key=lambda n: n["updated_time"], reverse=opts["order_dir"] == "DESC")
             i = (opts["page"] - 1) * opts["limit"]
             end = i + opts["limit"]
             return dict(items=entries[i:end], has_more=len(entries) > end)
@@ -307,3 +310,178 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("example.org", out.getvalue())
             request.return_value.json.return_value = {"tag_name": "not a version"}
             self.assertRaises(ValueError, updates.latest)
+
+    def test_worker_disabled_or_invalid_never_scans(self):
+        for env in (
+            {},
+            {iw.MODE: ""},
+            {iw.MODE: "yes"},
+            {iw.MODE: "all", iw.INTERVAL: "0"},
+            {iw.MODE: "all", iw.INTERVAL: "1441"},
+        ):
+            worker = iw.Worker(env)
+            worker.start()
+            worker.cycle()
+            self.assertIsNone(worker.thread)
+        self.assertFalse(k.DB.exists())
+        j.api.assert_not_called()
+
+    def test_recursive_pages_and_batch(self):
+        self.notes[M] = row(M, C)
+        self.notes[D] = row(D, D)
+        first = server.list_notes_recursive(A, page_size=1)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["total"], 2)
+        self.assertNotIn("body", first["items"][0])
+        self.assertEqual(server.list_notes_recursive(A, page=2, page_size=1)["items"][0]["id"], M)
+        self.assertEqual(server.list_notes_recursive(A, updated_after=10)["total"], 0)
+        result = server.read_notes_batch([M, N], 3)
+        self.assertEqual([r["id"] for r in result], [M, N])
+        self.assertEqual(result[0]["next_offset"], 3)
+        self.assertEqual(result[1]["body"], "old")
+        for keys, limit in [([], 1), ([N, N], 1), ([N, M], 15001), ([N], 0), ([N] * 11, 1)]:
+            self.assertRaises(ValueError, server.read_notes_batch, keys, limit)
+        self.assertFalse(k.DB.exists())
+
+    def test_automatic_incremental_lifecycle(self):
+        worker = iw.Worker({iw.MODE: A})
+        self.assertEqual(worker.minutes, 30)
+        self.notes.update({format(i, "032x"): row(format(i, "032x"), C) for i in range(7)})
+        self.notes[M] = row(M, D)
+        with (
+            patch.object(k, "sources", wraps=k.sources) as read,
+            patch.object(k, "embed", side_effect=AssertionError),
+        ):
+            worker.cycle()
+            self.assertEqual(worker.snapshot()["last_result"]["updated"], 8)
+            worker.cycle()
+            self.assertEqual(read.call_count, 8)
+            self.notes[N].update(updated_time=11, body="new")
+            del self.notes[format(0, "032x")]
+            worker.cycle()
+            self.assertEqual(read.call_count, 9)
+            self.assertEqual(worker.snapshot()["last_result"]["removed"], 1)
+            self.assertEqual(worker.snapshot()["state"], "ok")
+        self.assertNotIn(A, str(worker.snapshot()))
+
+    def test_worker_respects_policy_and_new_children(self):
+        self.notes[M] = row(M, C)
+        j.POLICY = Policy.load({ALLOW: A, DENY: B})
+        self.assertEqual(server.list_notes_recursive(A)["total"], 1)
+        self.assertRaises(ValueError, server.read_notes_batch, [N, M])
+        self.assertRaises(ValueError, server.list_notes_recursive, C)
+        worker = iw.Worker({iw.MODE: "all"})
+        worker.cycle()
+        self.assertEqual(worker.snapshot()["last_result"]["folders"], 1)
+        self.books[-1]["parent_id"] = A
+        worker.cycle()
+        self.assertEqual(worker.snapshot()["last_result"]["folders"], 2)
+        blocked = iw.Worker({iw.MODE: C})
+        blocked.cycle()
+        self.assertEqual(blocked.snapshot()["state"], "error")
+
+    def test_worker_lock_failure_recovery_and_shutdown(self):
+        worker = iw.Worker({iw.MODE: A, iw.INTERVAL: "1"})
+        lease = sqlite3.connect(str(k.DB) + ".worker")
+        try:
+            lease.execute("begin immediate")
+            worker.cycle()
+            self.assertEqual(worker.snapshot()["state"], "busy")
+        finally:
+            lease.close()
+        with patch.object(j, "list_notebooks", side_effect=RuntimeError("private")):
+            worker.cycle()
+            self.assertNotIn("private", str(worker.snapshot()))
+            self.assertEqual(worker.snapshot()["state"], "error")
+        with patch.object(k, "sources", side_effect=ValueError("private")):
+            worker.cycle()
+            self.assertEqual(worker.snapshot()["state"], "partial")
+        with patch.object(worker.stop, "wait", return_value=True) as wait:
+            worker.start()
+            worker.thread.join(5)
+            self.assertFalse(worker.thread.is_alive())
+            wait.assert_called_once_with(60)
+        self.assertEqual(worker.snapshot()["last_result"]["updated"], 1)
+
+    def test_menu_auto_index_preserves_mode_and_scope(self):
+        path = self.tmp / "config.toml"
+        path.write_text(
+            manage.settings(True).replace(
+                "env = {", 'env = { JOPLIN_ALLOW_NOTEBOOKS = "' + A + '", '
+            ),
+            encoding="utf8",
+        )
+        with patch.object(manage, "CFG", path), redirect_stdout(StringIO()):
+            before = manage.read_settings()
+            with patch("builtins.input", side_effect=["all", "", "NO"]):
+                manage.configure_auto()
+            self.assertEqual(before, manage.read_settings())
+            with patch("builtins.input", side_effect=[A, "", "YES"]):
+                manage.configure_auto()
+            before["env"].update({iw.MODE: A, iw.INTERVAL: "30"})
+            self.assertEqual(before, manage.read_settings())
+
+    def test_batch_resume_and_revision_guard(self):
+        self.notes[M] = row(M, C, "0123456789")
+        chunks = server.read_notes_batch([N, M], 3, [3, 5], [10, 10])
+        self.assertEqual([c["body"] for c in chunks], ["val", "567"])
+        self.assertEqual([c["next_offset"] for c in chunks], [6, 8])
+        self.notes[M]["updated_time"] = 11
+        with self.assertRaisesRegex(ValueError, "版本已变化"):
+            server.read_notes_batch([N, M], 3, [6, 8], [10, 10])
+        for offsets, versions in (([0], None), ([-1, 0], None), ([0, 22], None), (None, [10])):
+            self.assertRaises(ValueError, server.read_notes_batch, [N, M], 3, offsets, versions)
+
+    def test_time_filtered_listing_stops_before_older_pages(self):
+        self.notes = {f"{i:032x}": row(f"{i:032x}", D) for i in range(1000)}
+        for i, n in enumerate(self.notes.values()):
+            n["updated_time"] = i + 1
+        page = server.list_notes_recursive(D, updated_after=990)
+        self.assertEqual([n["updated_time"] for n in page["items"]], list(range(1000, 990, -1)))
+        self.assertEqual(self.listings, 1)
+        self.assertFalse(any("body" in r for r in page["items"]))
+
+    def test_unrestricted_worker_lists_tree_once_and_reports_progress(self):
+        self.notes = {f"{i:032x}": row(f"{i:032x}") for i in range(21)}
+        worker = iw.Worker({iw.MODE: "all"})
+        seen = []
+
+        def observe(note):
+            seen.append(worker.snapshot()["progress"]["updated"])
+            return {"body": "sample"}, 0
+
+        with (
+            patch.object(k, "sources", side_effect=observe),
+            patch.object(j, "list_notebooks", wraps=j.list_notebooks) as tree,
+        ):
+            worker.cycle()
+            tree.assert_called_once()
+        self.assertEqual(seen[5], 5)
+        self.assertEqual(worker.snapshot()["progress"]["completed"], 4)
+        self.assertEqual(worker.snapshot()["last_result"]["updated"], 21)
+
+    def test_worker_skips_moved_subtree(self):
+        worker = iw.Worker({iw.MODE: A})
+        self.notes[M] = row(M, C)
+
+        def move(row):
+            self.books[2]["parent_id"] = D
+            return {"body": "sample"}, 0
+
+        with patch.object(k, "sources", side_effect=move) as read:
+            worker.cycle()
+        self.assertEqual(worker.snapshot()["state"], "error")
+        self.assertEqual(read.call_count, 1)
+
+    def test_busy_worker_rechecks_lease_early(self):
+        worker = iw.Worker({iw.MODE: "all"})
+        lease = sqlite3.connect(str(k.DB) + ".worker")
+        try:
+            lease.execute("begin immediate")
+            with patch.object(worker.stop, "wait", return_value=True) as wait:
+                worker.run()
+                wait.assert_called_once_with(60)
+            self.assertEqual(worker.snapshot()["state"], "busy")
+            self.assertGreater(worker.snapshot()["next_attempt"], worker.snapshot()["last_attempt"])
+        finally:
+            lease.close()

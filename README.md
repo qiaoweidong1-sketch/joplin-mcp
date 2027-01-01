@@ -1,18 +1,20 @@
 # Joplin MCP
 
+[![Offline tests](https://github.com/qiaoweidong1-sketch/joplin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/qiaoweidong1-sketch/joplin-mcp/actions/workflows/ci.yml) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
 [English](README.en.md) · [下载 Windows 安装包](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) · [其他客户端](CLIENTS.md) · [更新记录](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md)
 
 在 Windows 上把 Joplin 桌面版接入 Codex，用自然语言搜索笔记、查看附件、整理目录。笔记编辑和笔记本重组先生成差异预览，最终由你在电脑上确认。
 
-**v1.3.1** · Python 3.10+ · 本地 STDIO · 31 个基础工具 · 5 个可选写入工具
+**v1.4.1** · Python 3.10+ · 本地 STDIO · 33 个基础工具 · 5 个可选写入工具
 
 这是独立开发的 MCP 服务。Codex 通过标准输入输出启动 Python，Python 通过本机 Web Clipper 数据接口访问 Joplin。OneDrive 同步仍由 Joplin 负责。服务无需 OneDrive 密码，也不开放公网端口。
 
 ## Windows 快速开始
 
-已有 Python 和 Joplin 时，可以从 [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) 下载 `Joplin-MCP-1.3.1-Setup.exe`。请先完成下面第 1、2 步，运行安装器后按提示在本机输入令牌，再执行第 5 步。安装器未使用代码签名证书，建议先比对同一版本的 `SHA256SUMS.txt`。它将文件安装到 `%LOCALAPPDATA%\JoplinMCP\versions\1.3.1`，创建开始菜单入口，首次安装默认只读。需要联网安装 Python 依赖。
+已有 Python 和 Joplin 时，可以从 [Releases](https://github.com/qiaoweidong1-sketch/joplin-mcp/releases/latest) 下载 `Joplin-MCP-1.4.1-Setup.exe`。请先完成下面第 1、2 步，运行安装器后按提示在本机输入令牌，再执行第 5 步。安装器未使用代码签名证书，建议先比对同一版本的 `SHA256SUMS.txt`。它将文件安装到 `%LOCALAPPDATA%\JoplinMCP\versions\1.4.1`，创建开始菜单入口，首次安装默认只读。需要联网安装 Python 依赖。
 
-**从 1.2.x 或 1.3.0 升级**　保持 Joplin 开启。运行新版安装器，或把新版 ZIP 解压到独立的固定目录再双击 `UPGRADE.cmd`。两种方式均会备份变更前的配置，沿用已有的显式 `--write` 模式和确认窗口。未识别到启用写入的配置时使用只读模式。保留旧目录，重启客户端后通过 `health_check` 核对版本。
+**从 1.2.x 或 1.3.x 升级**　保持 Joplin 开启。运行新版安装器，或把新版 ZIP 解压到独立的固定目录再双击 `UPGRADE.cmd`。两种方式均会备份变更前的配置，沿用已有的显式 `--write` 模式和确认窗口。未识别到启用写入的配置时使用只读模式。保留旧目录，重启客户端后通过 `health_check` 核对版本。
 
 也可解压源码包，按以下步骤手动安装。
 
@@ -29,7 +31,7 @@
 | `connection` | `ok` | `ok` |
 | `write` | `false` | `true` |
 | `write_source` | `argument` | `argument` |
-| `tool_count` | 31 | 36 |
+| `tool_count` | 33 | 38 |
 
 只读模式禁止更改 Joplin 中的笔记、标签和目录。索引、导出、生成预览等操作仍可在本机创建文件或临时数据。使用云端模型时，返回的笔记和附件可能进入模型上下文，请先阅读[数据与写入边界](SECURITY.md)。
 
@@ -81,6 +83,24 @@
 
 每批最多 10 份不同计划，同一笔记每批只能改一次。确认前后都会检查整批计划，每笔写入前再复查。批量操作可能部分成功，发生错误时根据 `completed`、`check_manually` 和 `not_attempted` 核对实际结果，未完成的项目重新预览。新建笔记本和添加标签有单独的确认窗口。服务没有永久删除工具。
 
+### 自动增量索引
+
+1. 安装后打开 `START.cmd` 选择 **8**。输入 `all` 扫描全部可见目录，或输入由英文逗号分隔的笔记本 ID，包含子目录。输入 `0` 关闭。默认关闭。
+2. 间隔留空即 30 分钟，也可指定 1–1440 分钟。输入 `YES` 保存后重启客户端。其他客户端可在 MCP 环境中设置 `JOPLIN_AUTO_INDEX` 和 `JOPLIN_INDEX_MINUTES`。
+3. 在实际 MCP 会话调用 `health_check` 查看 `auto_index`。`running` 表示正在扫描，`ok` 表示完成，`partial` 表示有失败项，`busy` 表示另一个进程占用索引，`error` 时检查连接和所选目录。`mode=invalid` 时请重新配置。菜单 3 单独运行诊断，不启动扫描。
+
+MCP 启动时扫描一次，每轮结束后等待指定间隔，退出即停止。无需 AI 定时任务。首轮读取所选范围内尚未缓存的笔记，后续遍历元数据，只重读新增、变更、失败或标记待检查的正文。每轮识别新增子目录，移除已扫描目录内消失的笔记缓存。删除整个目录、缩小范围或关闭扫描不会清空旧缓存。索引范围不限制读取权限。
+
+自动刷新使用本地 SQLite，沿用已有 OCR 配置，不生成向量，不修改笔记。确认写入窗口显示 150 秒倒计时，超时会报错并停止本次提交。
+
+扫描期间，`auto_index.progress` 会显示已完成目录数、总目录数、已更新和已移除的笔记数，以及当前目录剩余量。`next_attempt` 是下次尝试的 Unix 秒时间戳。其他进程正在扫描时，最多等待 60 秒再检查。扫描期间若子目录移出选定范围，会停止本轮并在下轮重新核对。
+
+### 批量读取
+
+先用 `list_notes_recursive` 指定根笔记本 ID，按 `updated_after`（Unix 毫秒，严格大于）筛选，按时间倒序获取元数据。默认每页 50 条，最多 100 条。同步期间分页可能变化，建议重叠时间范围并按 ID 去重。用 `read_notes_batch` 按顺序读取 1–10 篇，每篇默认 3000 字符，合计预算 30000 字符。若 `next_offset` 有值，用 `read_note` 续读。
+
+批量续读时，只保留还有 `next_offset` 的笔记。按相同顺序把返回的 `next_offset` 和 `updated_time` 分别传给 `offsets` 和 `expected_updated_times`。例如两篇笔记都读了 3000 字符，可传 `offsets=[3000,3000]`。若有版本变化，本次调用报错，重新读取对应笔记后再拼接。每篇按读取时的版本核验，不提供跨笔记事务快照。
+
 ### 检索和附件
 
 日常查找直接用 `search_notes`。要做关联推荐、按规则整理或语义搜索，先在 `START.cmd` 按 **4**，选择要索引的笔记本，按需包含下级目录。扫描间隔留空执行一次，输入分钟数可在窗口打开期间定期刷新。按 Ctrl+C 停止。同步或编辑后重新扫描，以原笔记为准。
@@ -129,12 +149,13 @@ JOPLIN_DENY_NOTEBOOKS = "33333333333333333333333333333333"
 | 5 | `python selftest.py` | 用合成数据离线自测，需要先安装 Python 依赖 |
 | 6 | `python manage.py check-update` | 查询 GitHub 上的新版本，仅提示下载地址 |
 | 7 | `python manage.py rollback` | 选择上一个可用安装目录，确认后以只读方式回退 |
+| 8 | `python manage.py auto-index` | 配置 MCP 自动索引 |
 
 已装好依赖时，打开管理菜单会自动查询 GitHub 最新正式版本。设置环境变量 `JOPLIN_CHECK_UPDATES=0` 可以关闭自动检查。MCP 服务进程不会检查更新。升级时请保留旧版本的目录、虚拟环境与配置备份。菜单 7 只切换 Codex 启动入口，不回滚任何笔记或索引。启用范围限制时禁止回退到缺少该能力的版本。
 
 安装器只更新 `%CODEX_HOME%\config.toml` 中的 `[mcp_servers.joplin]` 及其子项。未指定 CODEX_HOME 时使用 `%USERPROFILE%\.codex\config.toml`。配置变更前会备份已有文件，并生成不含令牌的 `manual-config.toml` 便于核对。保留工具禁用清单、已有自定义数据目录、笔记本权限规则及超时等设置。移动项目后请重新安装。
 
-- **仍只有 31 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.3.1`。
+- **仍只有 33 个工具**　按 3 检查当前项目是否匹配，核对 `args` 中的启动参数。显式 `--read-only` 或 `--write` 优先于旧环境变量 `JOPLIN_ENABLE_WRITE`。按 1 切换后重启客户端，确认新会话的 `build` 为 `JoplinHome`，版本为 `1.4.1`。
 - **clipper_unavailable**　确认 Joplin 已启动。初次安装时会在本机 41184 至 41194 端口探测服务。升级时优先保留原有端口。如果有多个实例或端口特殊，在 CMD 执行 `set JOPLIN_PORT=41187`（换成实际端口），接着在同一窗口执行 `START.cmd`。运行时只用安装选定的端口。
 - **credential_or_api_error**　先查看 `health_check` 的 `connection_detail`。遇到 `credential_access_denied` 时，使用原安装用户在本机菜单按 **3** 诊断。受限进程无法访问凭据时无需直接重置令牌。遇到 `credential_store_error` 时检查系统凭据服务。遇到 `credential_missing` 或 `authorization_rejected` 时核对当前 Joplin 配置和本机令牌。遇到 `api_error` 时检查 Web Clipper 的 API 响应。确需换令牌时，在本机项目目录运行 `.venv\Scripts\python.exe -m keyring set joplin_mcp token`，然后重新安装。令牌不要发进聊天、工单或 Git。
 - **写入弹窗无法打开**　确认使用当前 Windows 用户的交互式桌面和含 tkinter 的 Python。写入失败时先核对 Joplin 实际结果。
@@ -143,7 +164,7 @@ JOPLIN_DENY_NOTEBOOKS = "33333333333333333333333333333333"
 
 | 类别 | MCP 工具 |
 | --- | --- |
-| 连接和浏览 | `health_check`、`list_notebooks`、`list_notes`、`search_notes`、`read_note`、`list_tags`、`note_tags` |
+| 连接和浏览 | `health_check`、`list_notebooks`、`list_notes`、`list_notes_recursive`、`read_notes_batch`、`search_notes`、`read_note`、`list_tags`、`note_tags` |
 | 附件和链接 | `list_resources`、`read_image`、`read_document`、`pdf_page_image`、`list_links`、`export_resource`、`get_video_info`、`get_video_frame`、`extract_frames` |
 | 索引和检索 | `sync_index`、`index_status`、`build_vectors`、`semantic_search`、`related_notes` |
 | 整理和预览 | `audit_notebook`、`plan_organization`、`preview_links`、`preview_chat_summary`、`preview_note`、`list_backups`、`preview_restore` |

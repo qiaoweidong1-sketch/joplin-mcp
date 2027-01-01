@@ -293,6 +293,11 @@ def sync_index(notebook_id: str, batch_size: int = 20, refresh_ocr: bool = False
     if not 1 <= batch_size <= 100:
         raise ValueError("batch_size 取 1~100")
     j.path_for(folder)
+    return _sync_batch(folder, batch_size, refresh_ocr)
+
+
+def _sync_batch(folder, batch_size, refresh_ocr=False):
+    """Internal batch for a validated folder. Public calls always check the current tree."""
     with _LOCK:
         for key, work in list(_SCANS.items()):
             if work.expires <= time.monotonic():

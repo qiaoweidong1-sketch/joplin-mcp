@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.1
+
+- Reuse folder listings during unrestricted full refreshes. Recheck selected subtrees between batches and report live progress without note identifiers.
+- Stop fetching older metadata pages at the time boundary. Support per-note offsets and optional revision checks for batch reads.
+- Retry a busy automatic index lease within a minute.
+
+## 1.4.0
+
+- Add opt-in local refresh at startup and between scans, with subtree selection, cross-process exclusion and health diagnostics. Configure it with menu 8.
+- Add recursive metadata filtering and bounded batch reads. Read-only mode now exposes 33 tools and confirmed write mode exposes 38.
+- Display a countdown in the local confirmation window and report expired requests explicitly.
+- Add contributor templates, monthly dependency checks and CI verification of source and installer checksums.
+
 ## 1.3.1
 
 - Declare four explicit MCP hints on all 36 tools. Video tools now disclose temporary files and local FFmpeg or FFprobe execution. Previews, exports and index maintenance describe their local effects.

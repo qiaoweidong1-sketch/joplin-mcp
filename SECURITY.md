@@ -1,5 +1,7 @@
 # 数据与写入边界
 
+自动刷新默认关闭。启用后，即使 MCP 只读，也会在本机缓存正文和 OCR 文本。保护数据目录，按配置隔离不同 Joplin 资料库。停用不会擦除已有数据。后台扫描不会提交 Joplin 写入或生成向量。
+
 ## 凭据和网络
 
 - 安装器只向本机回环地址发送探测请求，探测阶段不附加授权令牌。选择端口后，Joplin API 请求使用该端口，禁止自动重定向和系统 HTTP 代理。请在可信电脑上核对 Web Clipper 端口，尤其是机器上有多个配置或多个服务时。
@@ -14,7 +16,7 @@
 
 | 工具 | readOnlyHint | destructiveHint | idempotentHint | 实际影响 |
 | --- | --- | --- | --- | --- |
-| 19 个查询与分析工具，包括 `health_check`、`index_status`、`semantic_search`、`plan_organization` | true | false | true | 不改笔记或索引。无索引时使用空的内存库。语义查询可能访问本机 Ollama。 |
+| 21 个查询与分析工具，包括 `health_check`、`index_status`、`semantic_search`、`plan_organization` | true | false | true | 不改笔记或索引。无索引时使用空的内存库。语义查询可能访问本机 Ollama。 |
 | `get_video_info`、`get_video_frame`、`extract_frames` | false | false | true | 临时写入视频并启动本机 FFprobe 或 FFmpeg。正常结束或报错时清理，重复调用会重新解码。 |
 | 6 个 `preview_*` 工具 | false | false | false | 在进程内生成短期计划，重复调用可能产生新编号，不提交修改。 |
 | `export_resource`、`build_vectors` | false | false | false | 分别导出新文件、补写缺失向量。重复调用可能继续处理下一批。 |

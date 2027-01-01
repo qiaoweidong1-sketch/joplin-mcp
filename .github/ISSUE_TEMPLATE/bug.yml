@@ -1,0 +1,16 @@
+name: Bug report / 问题反馈
+description: Use synthetic notes only. See SECURITY.md for private reports.
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Python, Joplin, MCP and client versions
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps with sample data, expected and actual results
+      description: Remove tokens, real notes, IDs, paths and account details.
+    validations:
+      required: true
